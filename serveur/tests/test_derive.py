@@ -636,3 +636,123 @@ class LotA2Test(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _flat_night(n, gap=(), restless=()):
+    """Nuit immobile à 60 bpm (epochs de 30 s), sans aucune donnée du mode
+    sommeil dans `gap` ; dans `restless`, un mouvement franc un epoch sur trois
+    et une FC à peine plus haute (62 bpm), comme l'éveil agité réel."""
+    motion, beats = [], []
+    for i in range(n):
+        if gap and gap[0] <= i < gap[1]:
+            continue
+        agite = restless and restless[0] <= i < restless[1]
+        m = 20.0 if agite and i % 3 == 0 else 0.1
+        motion.append(((i + 1) * staging.EPOCH_DS, m))
+        ibi = 968 if agite else 1000
+        beats.extend((i * staging.EPOCH_DS + k * ibi / 100.0, ibi) for k in range(int(300 // (ibi / 100.0))))
+    return motion, beats
+
+
+class GapStagingTest(unittest.TestCase):
+    """Un trou du mode sommeil n'est pas un epoch immobile (20/11/2026 : une
+    marche d'une heure classée « léger » ; 17/11 : 70 min d'anneau retiré en
+    « profond »)."""
+    n, gap = 240, (100, 140)
+
+    def test_active_gap_forced_awake(self):
+        motion, beats = _flat_night(self.n, self.gap)
+        awake = [True] * self.n                    # seuls les epochs SANS donnée comptent
+        stages, feats, _ = staging.stage_night(self.n, 0, motion, beats, awake)
+        self.assertEqual(feats["forced"], self.gap[1] - self.gap[0])
+        self.assertTrue(all(s == "awake" for s in stages[self.gap[0]:self.gap[1]]))
+        self.assertTrue(all(s != "awake" for s in stages[30:90]))
+
+    def test_ring_off_not_measured(self):
+        motion, beats = _flat_night(self.n, self.gap)
+        off = [self.gap[0] <= i < self.gap[1] for i in range(self.n)]
+        stages, feats, _ = staging.stage_night(self.n, 0, motion, beats, None, off)
+        self.assertEqual(feats["off"], 40)
+        self.assertEqual(feats["forced"], 0)
+        self.assertTrue(all(s == staging.OFF for s in stages[self.gap[0]:self.gap[1]]))
+        sm = staging.summarize(stages, feats["motion"])
+        self.assertEqual(sm[staging.OFF], 40 * 30)
+        self.assertEqual(sm["total"] + sm["awake"] + sm[staging.OFF], self.n * 30)
+        self.assertLess(sm["waso"], 40 * 30)       # le retrait n'est pas de l'éveil
+        self.assertEqual(sm["awakenings"], 0)
+
+    def test_cold_but_active_is_awake_not_off(self):
+        motion, beats = _flat_night(self.n, self.gap)
+        both = [self.gap[0] <= i < self.gap[1] for i in range(self.n)]
+        stages, feats, _ = staging.stage_night(self.n, 0, motion, beats, both, both)
+        self.assertEqual(feats["off"], 0)
+        self.assertTrue(all(s == "awake" for s in stages[self.gap[0]:self.gap[1]]))
+
+    def test_restless_wake_before_sleep(self):
+        motion, beats = _flat_night(self.n, restless=(0, 80))
+        orig = staging.DENS_BONUS
+        try:
+            staging.DENS_BONUS = 0.0                # sans le terme de densité : « léger »
+            before, _, _ = staging.stage_night(self.n, 0, motion, beats)
+        finally:
+            staging.DENS_BONUS = orig
+        stages, feats, _ = staging.stage_night(self.n, 0, motion, beats)
+        self.assertLess(sum(s == "awake" for s in before[5:75]) / 70, 0.5)
+        self.assertGreaterEqual(sum(s == "awake" for s in stages[5:75]) / 70, 0.8)
+        self.assertGreaterEqual(staging.summarize(stages, feats["motion"])["onset"], 70)
+        self.assertTrue(all(s != "awake" for s in stages[100:230]))
+
+
+class LeverTest(unittest.TestCase):
+    """L'anneau prolonge parfois sa fenêtre par-dessus un lever (20/11/2026 :
+    départ matinal, fenêtre jusqu'à 09:28 pour un lever à 04:47) :
+    la nuit s'arrête au lever, la période assise qui suit n'est pas du sommeil."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.raw = os.path.join(cls.tmp.name, "oura.db")
+        cls.der = os.path.join(cls.tmp.name, "derived.db")
+        start = datetime(2026, 9, 1, 12, 0)
+        t0 = start.timestamp() - 3600
+        ring = synth.Ring(cls.raw, t0)
+        ring.time_syncs(t0 + 60, t0 + 2 * 86400)
+        ring.day(start.timestamp(), (start + timedelta(hours=11)).timestamp())
+        cls.bed = bed = (start + timedelta(hours=11, minutes=30)).timestamp()
+        cls.wake = wake = bed + 4 * 3600
+        ring.night(bed, wake)
+        ring.day(wake, wake + 70 * 60, met_base=4.0)            # marche, hors mode sommeil
+        t = wake + 70 * 60
+        while t < wake + 190 * 60:                              # assis : mode sommeil, immobile
+            ring.ev(114, "sleep_acm_period", ring.rt(t + 30), {"acm_mad": [0.05, 0.1, 0.05, 0.01, 0.01, 0.0]})
+            t += 30
+        cls.ring_end = wake + 190 * 60
+        ring.ev(118, "bedtime_period", ring.rt(cls.ring_end + 300),
+                {"bedtime_start_ds": ring.rt(bed), "bedtime_end_ds": ring.rt(cls.ring_end)})
+        ring.close()
+        dn.run(cls.raw, cls.der, recompute_all=True, now=cls.ring_end + 7200, log=lambda *_: None)
+        cls.con = sqlite3.connect(f"file:{cls.raw}?mode=ro", uri=True)
+        d = sqlite3.connect(cls.der)
+        d.row_factory = sqlite3.Row
+        cls.rows = [dict(r) for r in d.execute("SELECT * FROM sleep_scores ORDER BY night")]
+        d.close()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.con.close()
+        cls.tmp.cleanup()
+
+    def test_window_cut_at_lever(self):
+        nights = oc.load_nights(self.con, oc.TimeAxis(self.con))
+        self.assertEqual(len(nights), 1)
+        n = nights[0]
+        self.assertLess(abs(n["end_unix"] - self.wake), 180)
+        self.assertEqual(len(n["levers"]), 1)
+        self.assertIn("raw_end_ds", n)
+
+    def test_scores_exclude_after_lever(self):
+        r = self.rows[0]
+        self.assertLessEqual(r["total"], 4.0)
+        self.assertLessEqual(r["in_bed"], 4.1)
+        self.assertLess(abs(r["stop_unix"] - self.wake), 180)
+        self.assertLess(abs(r["ring_stop_unix"] - self.ring_end), 180)

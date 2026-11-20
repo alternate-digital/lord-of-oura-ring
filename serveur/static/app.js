@@ -386,7 +386,8 @@ function timeChart(o) {
 }
 
 const STAGE = { W: { cls: "awake", name: "Éveil", row: 0 }, R: { cls: "rem", name: "REM", row: 1 },
-  L: { cls: "light", name: "Léger", row: 2 }, D: { cls: "deep", name: "Profond", row: 3 } };
+  L: { cls: "light", name: "Léger", row: 2 }, D: { cls: "deep", name: "Profond", row: 3 },
+  X: { cls: "off", name: "Anneau retiré (non mesuré)", row: null } };
 
 function hypnogram(stg, o = {}) {
   const box = document.createElement("div");
@@ -418,6 +419,11 @@ function hypnogram(stg, o = {}) {
   for (const r of runs) {
     const s = STAGE[r.c] || STAGE.L;
     const a = X(x0 + r.i * ep), b = X(x0 + (r.i + r.n) * ep);
+    if (s.row == null) {   // anneau retiré : bande hachurée sur toute la hauteur, pas de stade
+      g += `<rect x="${a}" y="${T}" width="${Math.max(1, b - a)}" height="${H - T - B}" fill="var(--line)" opacity=".35"/>`;
+      prev = null;
+      continue;
+    }
     const y = T + s.row * rowH;
     if (prev) {
       const py = T + prev.row * rowH;
@@ -586,7 +592,9 @@ async function pageSleep(m, date) {
         ${tile("Efficacité", num(n.efficiency), "%", "repère > 85 %")}
         ${tile("Latence", num(n.latency), "min", "repère 15–20 min", n.latency > 30 ? "up-bad" : "")}
         ${tile("Éveil après endormissement", num(n.waso), "min", `${pl(n.awakenings ?? 0, "réveil")} > 5 min`, n.waso > 20 ? "up-bad" : "")}
-        ${tile("Au lit", `${n.bedtime}–${n.wake_time}`, "", `endormi ${hm(n.onset_unix)} · réveil ${hm(n.end_unix)}`)}
+        ${tile("Au lit", `${n.bedtime}–${n.wake_time}`, "", `endormi ${hm(n.onset_unix)} · réveil ${hm(n.end_unix)}`
+          + (n.ring_stop_unix ? ` · lever à ${n.wake_time} (l'anneau prolongeait la nuit jusqu'à ${hm(n.ring_stop_unix)})` : "")
+          + (n.off_min ? ` · anneau retiré ${dur(n.off_min / 60)} (non mesuré)` : ""))}
         ${tile("Milieu du sommeil", hmDec(n.timing), "", n.timing_habit == null ? "note maximale jusqu'à 02:40"
           : `note maximale jusqu'à ${hmDec(2 + 40 / 60 + (n.timing_shift || 0))} · habituel ${hmDec(n.timing_habit)}`)}
       </div></div></div>`;
@@ -622,6 +630,12 @@ async function pageSleep(m, date) {
     <p><b>Fenêtre de sommeil</b> : détectée par l'anneau (analyse embarquée « bedtime »). Les minutes qui précèdent son
     passage en mode sommeil (premières mesures de mouvement et de battements de nuit, en général 3 à 17 min après le coucher)
     sont comptées comme éveil : la <b>latence</b> va du coucher détecté à la première période de 10 min de sommeil.
+    Quand l'anneau prolonge sa fenêtre par-dessus un <b>lever</b> (au moins 20 min hors mode sommeil dont 10 min
+    d'activité, ≥ 1,5 MET), la nuit s'arrête à ce lever : ce qui suit (transports, journée assise) n'est pas du sommeil.
+    En cours de nuit, une minute sans mesure de nuit mais avec de l'activité, du mouvement ou une mesure de FC de jour
+    compte comme éveil ; un <b>anneau retiré</b> (peau froide, charge) n'est ni sommeil ni éveil : non mesuré, hors du
+    temps au lit. Un éveil <b>agité</b> (mouvements francs fréquents sur ± 5 min) est reconnu comme tel, et non plus
+    comme du sommeil léger.
     Tant qu'aucun signe d'éveil n'a suivi la fin de la fenêtre, la nuit est <b>provisoire</b> (l'anneau la prolonge). <b>Stades</b> : heuristique ouverte
     (mouvement de l'accéléromètre + FC et régularité de la FC battement par battement, lissage par modèle de Markov caché,
     a priori circadiens : peu de REM dans la première heure, profond plutôt en début de nuit), avec des plafonds
@@ -693,8 +707,8 @@ async function pageRecovery(m, date) {
     (baisse au-delà de +3 à +5 bpm), équilibre HRV (14 derniers jours pondérés vs moyenne longue), écart de
     température (ne peut que diminuer la note), indice de récupération (optimal ≥ 6 h), sommeil de la nuit, équilibre
     du sommeil sur 14 jours, régularité du milieu de sommeil, activité de la veille.</p>
-    <p><b>Besoin de sommeil</b> : 7 h 45, estimé le 06/11/2026 sur 46 nuits (moyenne 7 h 40, nuits sans réveil
-    contraint 7 h 54, nuits libres 8 h 05) ; Oura l'estime sur 90 jours d'historique. La dette y est très sensible
+    <p><b>Besoin de sommeil</b> : 7 h 36, estimé sur 59 nuits (nuits saines 7 h 30, levers après 10:00 7 h 53,
+    week-ends 8 h 02) ; 7 h 45 avant le 20/11/2026, quand l'éveil agité comptait encore comme sommeil ; Oura l'estime sur 90 jours d'historique. La dette y est très sensible
     (une demi-heure de besoin en plus ≈ 4 h de dette sur 14 jours).
     <b>Dette de sommeil</b> (définition Oura) : manque de sommeil des 14 derniers jours par rapport à ce besoin, les nuits
     récentes pesant davantage ; une nuit plus longue la rembourse. Aucune, faible (&lt; 2 h), modérée (2–5 h), élevée (&gt; 5 h) ;
@@ -1149,12 +1163,19 @@ async function pageData(m, tab) {
       <th class="n" title="battements conservés après filtrage des artefacts">Battements gardés</th>
       <th class="n" title="intervalles de 5 min avec une FC valide pendant le sommeil">FC valide</th>
       <th class="n" title="fenêtres de 5 min où la respiration a pu être estimée">Respiration</th>
+      <th class="n" title="minutes sans mesure de nuit mais avec activité, mouvement ou FC de jour : comptées en éveil">Éveil hors mode nuit</th>
+      <th class="n" title="anneau retiré ou en charge pendant la nuit : non mesuré">Non porté</th>
+      <th class="n" title="l'anneau prolongeait sa fenêtre au-delà d'un lever">Coupée au lever</th>
       <th>Source FC</th><th>Horloge</th><th>Statut</th></tr>
       ${qd.nights.map((n) => `<tr><td><a href="#/sommeil/${n.night}">${dayLabel(n.night)}</a></td>
         <td class="n">${n.lead_min == null ? "—" : num(n.lead_min, 1) + " min"}</td>
         <td class="n"${cls(n.beats_kept_pct, 90)}>${n.beats_kept_pct == null ? "—" : num(n.beats_kept_pct, 1) + " %"}</td>
         <td class="n"${cls(n.hr_bins_pct, 90)}>${n.hr_bins_pct == null ? "—" : num(n.hr_bins_pct) + " %"}</td>
-        <td class="n">${n.resp_n ?? "—"}</td><td>${esc(n.hr_source || "—")}</td><td>${esc(n.axis_mode || "—")}</td>
+        <td class="n">${n.resp_n ?? "—"}</td>
+        <td class="n">${n.forced_awake_min ? num(n.forced_awake_min, 1) + " min" : "—"}</td>
+        <td class="n">${n.off_min ? num(n.off_min, 1) + " min" : "—"}</td>
+        <td class="n">${n.ring_stop_unix ? `${hm(n.stop_unix)} (anneau : ${hm(n.ring_stop_unix)})` : "—"}</td>
+        <td>${esc(n.hr_source || "—")}</td><td>${esc(n.axis_mode || "—")}</td>
         <td>${n.provisional ? `<span class="badge warn">en cours</span> ` : ""}${n.ref_excluded ? `<span class="badge">hors réf. : ${esc(n.ref_excluded)}</span>` : ""}</td></tr>`).join("")}
       </table></div></div>
       <div class="card"><h2>Journées <span class="right small muted">04:00 → 03:59</span></h2><div class="scroll"><table class="tbl"><tr><th>Jour</th><th class="n">Anneau porté</th>

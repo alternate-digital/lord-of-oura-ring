@@ -363,7 +363,7 @@ def briefing_with_state(b, n):
 
 def staging_payload(d, n):
     st = safe_q(d, "SELECT stage FROM night_staging WHERE night=? ORDER BY epoch", (n["night"],))
-    code = {"awake": "W", "light": "L", "deep": "D", "rem": "R"}
+    code = {"awake": "W", "light": "L", "deep": "D", "rem": "R", "off": "X"}
     return {"start": n.get("start_unix"), "epoch_s": 30,
             "stages": "".join(code.get(s["stage"], "L") for s in st)}
 
@@ -557,7 +557,8 @@ def quality(days: int = Query(30, ge=7, le=365)):
     if not d:
         raise HTTPException(503, "derived.db absent")
     nights_q = safe_q(d, "SELECT night, provisional, axis_mode, hr_source, staging_source, ref_excluded,"
-                         " beats_kept_pct, lead_min, hr_bins_pct, resp_n, in_bed FROM sleep_scores"
+                         " beats_kept_pct, lead_min, hr_bins_pct, resp_n, in_bed, forced_awake_min, off_min,"
+                         " ring_stop_unix, stop_unix FROM sleep_scores"
                          " ORDER BY night DESC LIMIT ?", (days,))
     days_q = safe_q(d, "SELECT day, partial, worn_min, awake_min, nonworn_min, met_cover_pct, hr_day_n, charge_min, rest_min"
                        " FROM activity_daily ORDER BY day DESC LIMIT ?", (days,))
@@ -908,6 +909,11 @@ def _night_ctx(r):
     o = {name: (_hmin(r[k]) if k in CHAT_HOURS else r[k]) for k, name in CHAT_NIGHT_KEYS
          if r.get(k) is not None}
     o["coucher_lever"] = f"{r.get('bedtime')}–{r.get('wake_time')}"
+    if r.get("ring_stop_unix"):
+        o["fin_de_nuit"] = (f"lever actif à {r.get('wake_time')} (marche, activité) : nuit écourtée ; "
+                            f"la période assise qui suit, jusqu'à {_clock(r['ring_stop_unix'])}, n'est pas du sommeil")
+    if r.get("off_min"):
+        o["anneau_retire_non_mesure"] = _hmin(r["off_min"] / 60)
     if r.get("provisional"):
         o["nuit_en_cours"] = True
     return o
@@ -1125,7 +1131,8 @@ def tool_courbes_nuit(date):
     series = safe_q(d, "SELECT t, hr, rmssd, resp, motion, temp FROM night_series WHERE night=? ORDER BY t", (date,))
     stages = [r["stage"] for r in safe_q(d, "SELECT stage FROM night_staging WHERE night=? ORDER BY epoch", (date,))]
     d.close()
-    names = {"awake": "éveil", "light": "léger", "deep": "profond", "rem": "REM"}
+    names = {"awake": "éveil", "light": "léger", "deep": "profond", "rem": "REM",
+             "off": "anneau retiré (non mesuré)"}
     runs, t0 = [], n.get("start_unix")
     if t0:
         i = 0

@@ -374,7 +374,7 @@ def in_intervals(x, intervals):
 def load_nights(con, axis, min_h=3.0, max_h=16.0):
     """Fenêtres de sommeil issues de bedtime_period (analyse embarquée),
     dédupliquées : révisions successives d'une même nuit (chevauchement > 50 %),
-    la plus récente l'emporte."""
+    la plus récente l'emporte ; puis coupées au premier lever franc (trim_night)."""
     from datetime import datetime
     raw = []
     for rt, dj in rows(con, "SELECT ring_timestamp, decoded_json FROM events"
@@ -400,6 +400,7 @@ def load_nights(con, axis, min_h=3.0, max_h=16.0):
                 break
         else:
             out.append(dict(r))
+    out = [trim_night(con, axis, r) for r in out]
     for r in out:
         r["night"] = datetime.fromtimestamp(r["end_unix"]).strftime("%Y-%m-%d")
     # une nuit par date : la plus longue
@@ -409,6 +410,80 @@ def load_nights(con, axis, min_h=3.0, max_h=16.0):
         if b is None or (r["end_ds"] - r["start_ds"]) > (b["end_ds"] - b["start_ds"]):
             best[r["night"]] = r
     return [best[k] for k in sorted(best)]
+
+
+# Lever franc dans la fenêtre. L'anneau prolonge parfois sa fenêtre « bedtime »
+# par-dessus un lever : le 20/11/2026 (départ matinal), fenêtre 02:25 →
+# 09:28 alors que la personne marchait dès 04:47 (73 min sans donnée du mode
+# sommeil, 48 min ≥ 1,5 MET, ~3 200 pas, peau à 26 °C) puis restait assise dans
+# les transports ; 5 h 44 de « sommeil » pour environ 1 h 30 réelle.
+# Lever = au moins 20 min sans donnée du mode sommeil (tags 114 et 96) dont au
+# moins 10 min d'activité (≥ 1,5 MET). Sur les 59 nuits précédentes, aucun
+# trou ne s'en approche (au plus 6 min actives : passage aux toilettes).
+LEVER_GAP_MIN = 20
+LEVER_ACTIVE_MIN = 10
+# Couverture minimale du mode sommeil pour qu'un segment de la fenêtre soit LA nuit.
+NIGHT_MIN_SLEEPMODE_MIN = 45
+
+
+def sleep_mode_minutes(con, s_ds, e_ds):
+    """Minutes de [s_ds, e_ds) (index depuis s_ds) couvertes par une donnée du
+    mode sommeil de l'anneau : mouvement (tag 114) ou battements (tag 96)."""
+    n = max(0, int((e_ds - s_ds + 599) // 600))
+    have = [False] * n
+    for (rt,) in con.execute("SELECT ring_timestamp FROM events WHERE tag IN (?, ?)"
+                             " AND ring_timestamp>=? AND ring_timestamp<?", (T_ACM, T_IBI, s_ds, e_ds)):
+        i = int((rt - s_ds) // 600)
+        if 0 <= i < n:
+            have[i] = True
+    return have
+
+
+def night_levers(con, axis, s_ds, e_ds, have=None):
+    """Levers francs dans [s_ds, e_ds) : [(début_ds, fin_ds)] des trous d'au moins
+    LEVER_GAP_MIN minutes sans donnée du mode sommeil, avec au moins
+    LEVER_ACTIVE_MIN minutes à ≥ 1,5 MET."""
+    have = sleep_mode_minutes(con, s_ds, e_ds) if have is None else have
+    out, i, n = [], 0, len(have)
+    while i < n:
+        if have[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and not have[j]:
+            j += 1
+        a, b = s_ds + i * 600, min(e_ds, s_ds + j * 600)
+        if j - i >= LEVER_GAP_MIN:
+            t0, t1 = axis(a), axis(b)
+            if t0 and t1:
+                act = sum(1 for d in activity_minutes(con, axis, t0, t1).values() if d["met"] >= MET_LIGHT)
+                if act >= LEVER_ACTIVE_MIN:
+                    out.append((a, b))
+        i = j
+    return out
+
+
+def trim_night(con, axis, night):
+    """Fenêtre de nuit coupée aux levers francs : la nuit est le PREMIER segment
+    où le mode sommeil couvre au moins 45 min (un lever avant tout sommeil —
+    relevé après une longue insomnie — la fait commencer après lui) ; ce qui
+    suit le lever (transports, journée assise…) n'en fait plus partie. La
+    fenêtre de l'anneau reste dans raw_start_ds / raw_end_ds."""
+    S, E = night["start_ds"], night["end_ds"]
+    have = sleep_mode_minutes(con, S, E)
+    levers = night_levers(con, axis, S, E, have)
+    if not levers:
+        return night
+    cuts = [S] + [x for lv in levers for x in lv] + [E]
+    for a, b in zip(cuts[::2], cuts[1::2]):
+        if sum(have[int((a - S) // 600):int((b - S) // 600)]) < NIGHT_MIN_SLEEPMODE_MIN:
+            continue
+        su, eu = axis(a), axis(b)
+        if su is None or eu is None or eu <= su:
+            continue
+        return {**night, "start_ds": a, "end_ds": b, "start_unix": su, "end_unix": eu,
+                "raw_start_ds": S, "raw_end_ds": E, "levers": levers}
+    return night
 
 
 # ---------------------------------------------------------------- séries cardiaques

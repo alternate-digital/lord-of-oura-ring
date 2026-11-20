@@ -19,7 +19,15 @@ caractéristique circadienne) :
   passer en mode sommeil (premiers tags 114 / 96). Pendant ce trou, aucune
   caractéristique : seul l'a priori déciderait (« léger »), alors que le
   mouvement (tag 71) et la FC diurne (tag 128) montrent une personne éveillée.
-  Ces epochs sont donc comptés en éveil (latence d'endormissement réelle).
+  Ces epochs sont donc comptés en éveil (latence d'endormissement réelle) ;
+- trous en cours de nuit : un epoch SANS donnée du mode sommeil n'est pas un
+  epoch immobile. Quand les données du mode jour y montrent une personne active
+  (≥ 1,5 MET, mouvement du tag 71, mesure de FC de jour) ou un anneau retiré
+  (peau froide), il est forcé en éveil (masque `awake`, calculé par
+  derive_night) : sans cela, le Viterbi prolongeait le stade précédent — une
+  marche d'une heure en « léger » (20/11/2026), 70 min d'anneau retiré en
+  « profond » (17/11/2026). Un anneau retiré est ensuite marqué « off » (non
+  mesuré). Un trou sans aucune donnée reste au Viterbi.
 """
 import bisect
 import math
@@ -27,6 +35,10 @@ import statistics
 
 EPOCH_DS = 300                  # 30 s
 STATES = ("awake", "light", "deep", "rem")
+SLEEP = ("light", "deep", "rem")
+# « off » : anneau retiré (ou en charge) sans donnée du mode sommeil — NON
+# MESURÉ : ni sommeil, ni éveil, hors du temps au lit (cf. summarize).
+OFF = "off"
 MOTION_AWAKE = 2.0              # MAD tag 114 : > 2 = mouvement franc (p90 nuit ≈ 0,3)
 MOTION_RESTLESS = 0.5
 
@@ -44,6 +56,19 @@ LOG_PRIOR = {"awake": -1.5, "light": 0.0, "deep": -0.3, "rem": 0.0}
 # est abaissé par dichotomie pour CETTE nuit. Garde-fou contre des valeurs
 # impossibles, pas un recalage vers la norme (NSF adulte : N3 16–20 %, REM 21–30 %).
 CAPS = {"deep": 0.25, "rem": 0.30}
+# Densité de mouvements francs (part des epochs > MOTION_AWAKE sur ± 5 min, trous
+# du mode sommeil exclus) : l'éveil agité avant l'endormissement en compte
+# 0,19 (médiane), le sommeil 0,05 ; au-delà de 0,25 : 40 % de cet éveil contre
+# 1,8 % des epochs de sommeil (59 nuits). Le mouvement d'un seul epoch, lissé
+# par la persistance du Viterbi, ne suffisait pas : le 20/11/2026, une heure
+# d'éveil agité (densité 0,3–0,5, FC 76–85, confirmé par la personne) passait
+# en « léger ». Bonus d'éveil linéaire de 0 (densité 0,20) à DENS_BONUS (0,50 et
+# plus) : même résultat sur cette nuit qu'à partir de 0,15, mais deux fois moins
+# de sommeil retiré ailleurs (−7 min par nuit en moyenne ; les epochs reclassés
+# ont une FC de +7,7 bpm sur la médiane du sommeil, contre +0,6 pour le léger
+# et +13 pour l'éveil avant endormissement).
+DENS_HALF = 10
+DENS_FROM, DENS_TO, DENS_BONUS = 0.20, 0.50, 3.0
 # planchers d'échelle des z robustes : une FC très stable (MAD ~1 bpm)
 # gonflerait sinon des écarts insignifiants
 Z_FLOOR = {"hr": 2.5, "irr": 0.8}
@@ -87,13 +112,20 @@ def epoch_features(n, s_ds, motion_events, beats):
     hr_s = _roll(hr_e, 5, statistics.median)
     irr = _roll(hr_e, 5, lambda w: statistics.pstdev(w) if len(w) >= 4 else None)
     mot_s = _roll(motion, 2, max)
-    return {"motion": motion, "motion_s": mot_s, "hr": hr_e, "hr_s": hr_s,
+    nod = nodata_epochs(n, s_ds, motion_events, beats)
+    dens = []
+    for i in range(n):
+        w = [motion[k] for k in range(max(0, i - DENS_HALF), min(n, i + DENS_HALF + 1)) if not nod[k]]
+        dens.append(sum(1 for m in w if m > MOTION_AWAKE) / len(w) if len(w) >= 8 else None)
+    return {"motion": motion, "motion_s": mot_s, "hr": hr_e, "hr_s": hr_s, "dens": dens,
             "z_hr": _robust_z(hr_s, Z_FLOOR["hr"]), "z_irr": _robust_z(irr, Z_FLOOR["irr"])}
 
 
-def _emission(st, zf, mot, mot_s, u_min, frac, bias=None):
+def _emission(st, zf, mot, mot_s, u_min, frac, bias=None, dens=None):
     mus, sds = EMIT[st]
     s = LOG_PRIOR[st] + (bias or {}).get(st, 0.0)
+    if st == "awake" and dens is not None and dens > DENS_FROM:
+        s += DENS_BONUS * min(1.0, (dens - DENS_FROM) / (DENS_TO - DENS_FROM))
     for z, mu, sd in zip(zf, mus, sds):
         if z is not None:
             z = max(-4.0, min(4.0, z))
@@ -131,8 +163,23 @@ def leading_gap(n, s_ds, motion_events, beats):
     return max(0, min(n, min(firsts)))
 
 
-def viterbi(feats, n, bias=None, lead=0):
-    """lead : epochs de tête forcés en éveil (cf. leading_gap)."""
+def nodata_epochs(n, s_ds, motion_events, beats):
+    """Epochs sans aucune donnée du mode sommeil (ni mouvement tag 114, ni battement)."""
+    have = [False] * n
+    for rt, _ in motion_events:
+        i = int((rt - EPOCH_DS / 2 - s_ds) // EPOCH_DS)
+        if 0 <= i < n:
+            have[i] = True
+    for t, _ in beats:
+        i = int((t - s_ds) // EPOCH_DS)
+        if 0 <= i < n:
+            have[i] = True
+    return [not h for h in have]
+
+
+def viterbi(feats, n, bias=None, lead=0, force=None):
+    """lead : epochs de tête forcés en éveil (cf. leading_gap) ; force : masque
+    d'epochs forcés en éveil (trous du mode sommeil avec activité du mode jour)."""
     ls, lsw = math.log(P_STAY), math.log((1 - P_STAY) / 3)
     idx = {s: k for k, s in enumerate(STATES)}
     trans = [[ls if a == b else lsw + PAIR_PENALTY.get((a, b), 0.0) for b in STATES] for a in STATES]
@@ -141,10 +188,11 @@ def viterbi(feats, n, bias=None, lead=0):
     for i in range(n):
         zf = (feats["z_hr"][i], feats["z_irr"][i])
         u = i * EPOCH_DS / 600.0
-        if i < lead:
+        if i < lead or (force and force[i]):
             em = [0.0 if s == "awake" else -30.0 for s in STATES]
         else:
-            em = [_emission(s, zf, feats["motion"][i], feats["motion_s"][i], u, i / max(1, n - 1), bias)
+            em = [_emission(s, zf, feats["motion"][i], feats["motion_s"][i], u, i / max(1, n - 1), bias,
+                            feats["dens"][i] if "dens" in feats else None)
                   for s in STATES]
         cur, bk = [], []
         for b in range(4):
@@ -168,13 +216,24 @@ def _share(stages, st):
     return sum(1 for s in stages if s == st) / sleep if sleep else 0.0
 
 
-def stage_night(n, s_ds, motion_events, beats):
+def stage_night(n, s_ds, motion_events, beats, awake=None, off=None):
     """→ (stages, feats, caps_appliqués). feats["lead"] = epochs de tête
-    forcés en éveil (avant le passage de l'anneau en mode sommeil)."""
+    forcés en éveil (avant le passage de l'anneau en mode sommeil) ;
+    awake / off : masques (n booléens) des epochs où le mode jour montre un
+    éveil / un anneau retiré ou en charge. Seuls ceux SANS donnée du mode
+    sommeil sont pris en compte : forcés en éveil (feats["forced"] = leur
+    nombre), puis marqués OFF pour le retrait (feats["off"])."""
     feats = epoch_features(n, s_ds, motion_events, beats)
     lead = feats["lead"] = leading_gap(n, s_ds, motion_events, beats)
+    nod = nodata_epochs(n, s_ds, motion_events, beats)
+    awake = awake or [False] * n
+    # peau froide MAIS activité (doigts froids dehors) : éveil, pas retrait
+    offm = [bool(o and z and not a) for o, z, a in zip(off, nod, awake)] if off else [False] * n
+    force = [bool(a and z) or o for a, z, o in zip(awake, nod, offm)]
+    feats["forced"] = sum(1 for i, f in enumerate(force) if f and i >= lead and not offm[i])
+    feats["off"] = sum(offm)
     bias = {}
-    stages = viterbi(feats, n, bias, lead)
+    stages = viterbi(feats, n, bias, lead, force)
     capped = []
     # abaisser l'a priori d'un stade redistribue ses epochs vers les autres :
     # on boucle jusqu'à ce que TOUS les plafonds soient respectés (06/10 :
@@ -188,17 +247,18 @@ def stage_night(n, s_ds, motion_events, beats):
             for _ in range(8):
                 mid = (lo + hi) / 2
                 bias[st] = mid
-                if _share(viterbi(feats, n, bias, lead), st) > cap:
+                if _share(viterbi(feats, n, bias, lead, force), st) > cap:
                     hi = mid
                 else:
                     lo = mid
             bias[st] = lo
-            stages = viterbi(feats, n, bias, lead)
+            stages = viterbi(feats, n, bias, lead, force)
             changed = True
             if st not in capped:
                 capped.append(st)
         if not changed:
             break
+    stages = [OFF if o else s for s, o in zip(stages, offm)]
     return stages, feats, capped
 
 
@@ -208,18 +268,19 @@ def summarize(stages, motion, epoch_s=30):
     - endormissement : 1er epoch ouvrant 10 min consécutives de sommeil ;
     - fin : dernier epoch de sommeil ;
     - WASO : éveil entre endormissement et fin ;
-    - réveils > 5 min : périodes d'éveil de ≥ 10 epochs après l'endormissement.
+    - réveils > 5 min : périodes d'éveil de ≥ 10 epochs après l'endormissement ;
+    - anneau retiré (OFF) : ni sommeil, ni éveil (non mesuré).
     """
     n = len(stages)
     onset = None
     for i in range(n):
-        if i + 20 <= n and all(s != "awake" for s in stages[i:i + 20]):
+        if i + 20 <= n and all(s in SLEEP for s in stages[i:i + 20]):
             onset = i
             break
     if onset is None:
-        onset = next((i for i, s in enumerate(stages) if s != "awake"), n)
-    end = max((i for i, s in enumerate(stages) if s != "awake"), default=onset)
-    d = {"deep": 0, "light": 0, "rem": 0, "awake": 0}
+        onset = next((i for i, s in enumerate(stages) if s in SLEEP), n)
+    end = max((i for i, s in enumerate(stages) if s in SLEEP), default=onset)
+    d = {"deep": 0, "light": 0, "rem": 0, "awake": 0, OFF: 0}
     for s in stages:
         d[s] += epoch_s
     waso = sum(epoch_s for s in stages[onset:end + 1] if s == "awake")
@@ -227,6 +288,10 @@ def summarize(stages, motion, epoch_s=30):
     for i in range(onset, end + 1):
         if stages[i] == "awake":
             run += 1
+        elif stages[i] == OFF:
+            if run >= 10:
+                awakenings += 1
+            run = 0
         else:
             if run >= 10:
                 awakenings += 1

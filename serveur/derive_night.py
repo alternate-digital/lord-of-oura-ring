@@ -42,6 +42,11 @@ Définitions alignées sur la documentation Oura quand elle existe :
   les nuits qui suivent un jour noté « maladie » dans le journal et celles
   qui présentent des signes de tension marqués), sinon une infection gonfle
   la moyenne et l'écart-type et masque les écarts des nuits suivantes ;
+- la nuit s'arrête au premier lever franc, même si l'anneau prolonge sa fenêtre
+  (oc.trim_night) ; en cours de nuit, un trou du mode sommeil avec de l'activité
+  est de l'éveil, un anneau retiré n'est pas mesuré (ni sommeil, ni temps au
+  lit), et l'éveil agité (mouvements francs fréquents) n'est plus du « léger »
+  (staging, VERSION 7, nuit du 20/11/2026) ;
 - une nuit reste « provisoire » tant qu'aucun signe d'éveil n'a été observé
   après la fin de sa fenêtre (l'anneau la prolonge au fil de la nuit) : pas de
   résumé du matin avant sa clôture.
@@ -66,7 +71,7 @@ from datetime import datetime, timedelta
 import oura_core as oc
 import staging
 
-VERSION = 6                      # incrémenter → recalcul de toutes les nuits
+VERSION = 7                      # incrémenter → recalcul de toutes les nuits
 LLM_URL = os.environ.get("OURA_LLM_URL", "http://127.0.0.1:8012/v1/chat/completions")
 # Résumé du matin : le qwen3.8-27b résident de la RTX 3090 (préchargé par
 # llama-swap) quand il est disponible, sinon le 4B de la P40.
@@ -93,8 +98,12 @@ SCORE_SOURCE = ("sous-scores : anchors publiés (dmturner44/oura_sleep_score_alg
 # Besoin de sommeil : 7 h 45, estimé à la passe de conformité du 06/11/2026 sur
 # 46 nuits (moyenne des nuits saines 7 h 40, nuits sans réveil contraint — lever
 # après 10:00 — 7 h 54, nuits libres 8 h 05). Avant : 7 h 30 fixé à la main.
+# Ramené à 7 h 36 le 20/11/2026 (VERSION 7) : l'éveil agité et les trous du mode
+# sommeil ne comptent plus comme sommeil, les durées mesurées baissent de 12 min
+# en moyenne (59 nuits : saines 7 h 42 → 7 h 30, lever après 10:00 8 h 08 →
+# 7 h 53, week-ends 8 h 10 → 8 h 02) ; le besoin suit la même échelle.
 # La dette y est très sensible (+0,5 h de besoin ≈ +4 h de dette sur 14 jours).
-SLEEP_NEED_H = 7.75
+SLEEP_NEED_H = 7.6
 # Dette de sommeil (Oura, support « Sleep Debt ») : 14 derniers jours, nuits
 # récentes pondérées davantage, au moins 5 nuits ; aucune / faible < 2 h /
 # modérée 2–5 h / élevée > 5 h.
@@ -286,7 +295,49 @@ def night_input_hash(con, night):
     s, e = night["start_ds"], night["end_ds"]
     cnt, mx = con.execute("SELECT COUNT(*), MAX(id) FROM events WHERE ring_timestamp>=?"
                           " AND ring_timestamp<?", (s - 36000, e + 36000)).fetchone()
-    return hashlib.sha1(f"{VERSION}|{s}|{e}|{cnt}|{mx}".encode()).hexdigest()[:16]
+    raw = night.get("raw_end_ds")          # fenêtre de l'anneau, si coupée à un lever
+    return hashlib.sha1(f"{VERSION}|{s}|{e}|{raw}|{cnt}|{mx}".encode()).hexdigest()[:16]
+
+
+SKIN_OFF_C = 30.0                # peau sous 30 °C : anneau retiré (même seuil que la grille d'activité)
+
+
+def dayside_epochs(con, axis, night, n, charging):
+    """Epochs de 30 s où les données du MODE JOUR montrent → (éveil, retrait) :
+    éveil = minute à ≥ 1,5 MET, mouvement (tag 71) ou mesure de FC de jour
+    (tag 128, suspendue en mode sommeil) ; retrait = anneau en charge ou peau
+    sous 30 °C. staging ne retient que les epochs sans AUCUNE donnée du mode
+    sommeil."""
+    S = night["start_ds"]
+    t0, t1 = night["start_unix"], night["end_unix"]
+    mask, off = [False] * n, [False] * n
+
+    def mark_minute(m):
+        a, b = axis.to_ds(m), axis.to_ds(m + 60)
+        if a is None or b is None:
+            return
+        for i in range(max(0, int((a - S) // staging.EPOCH_DS)), min(n, int((b - S) // staging.EPOCH_DS) + 1)):
+            mask[i] = True
+    for m, d in oc.activity_minutes(con, axis, t0, t1).items():
+        if d["met"] >= oc.MET_LIGHT:
+            mark_minute(m)
+    for m, s in oc.motion_minutes(con, axis, t0, t1).items():
+        if s > 0:
+            mark_minute(m)
+    for m in oc.day_hr_minutes(con, axis, t0, t1, min_beats=1):
+        mark_minute(m)
+    for rt, dj in oc.rows(con, "SELECT ring_timestamp, decoded_json FROM events WHERE tag=?"
+                               " AND ring_timestamp>=? AND ring_timestamp<?", (oc.T_TEMP, S, night["end_ds"])):
+        v = oc.skin_temp(oc.jget(dj))
+        if (v is not None and v < SKIN_OFF_C) or oc.in_intervals(rt, charging):
+            i = int((rt - S) // staging.EPOCH_DS)
+            for k in range(max(0, i - 2), min(n, i + 3)):
+                off[k] = True
+    for a, b in charging:
+        if b > S and a < night["end_ds"]:
+            for i in range(max(0, int((a - S) // staging.EPOCH_DS)), min(n, int((b - S) // staging.EPOCH_DS) + 1)):
+                off[i] = True
+    return mask, off
 
 
 def compute_night(con, axis, night, charging):
@@ -300,13 +351,14 @@ def compute_night(con, axis, night, charging):
             mev.append((rt, max(vals)))
     raw_beats = oc.load_beats(con, S, E)
     beats = oc.clean_beats(raw_beats)
-    stages, feats, capped = staging.stage_night(n, S, mev, beats)
+    awake_mask, off_mask = dayside_epochs(con, axis, night, n, charging)
+    stages, feats, capped = staging.stage_night(n, S, mev, beats, awake_mask, off_mask)
     sm = staging.summarize(stages, feats["motion"])
 
     onset_ds = S + sm["onset"] * staging.EPOCH_DS
     end_ds = S + (sm["end"] + 1) * staging.EPOCH_DS
     total_s = sm["total"]
-    in_bed_s = (E - S) / 10.0
+    in_bed_s = (E - S) / 10.0 - sm[staging.OFF]     # anneau retiré : non mesuré
 
     # --- FC / HRV : bins 5 min calculés par l'anneau, pendant le sommeil
     bins = oc.hrv_bins(con, S, E)
@@ -350,7 +402,7 @@ def compute_night(con, axis, night, charging):
                     break
             stab.append(t)
         rem_h = [sum(staging.EPOCH_DS / 10 for s in stages[max(0, int((t - S) // staging.EPOCH_DS)):]
-                     if s != "awake") / 3600 for t in stab]
+                     if s in staging.SLEEP) / 3600 for t in stab]
         recovery_h = statistics.fmean(rem_h)
         hr_stable_at = statistics.median(stab)
 
@@ -382,7 +434,7 @@ def compute_night(con, axis, night, charging):
     mid_h = local_hours((onset_u + end_u) / 2) if onset_u and end_u else None
 
     eff = 100.0 * total_s / in_bed_s if in_bed_s else 0.0
-    sleep_epochs = sum(1 for s in stages[sm["onset"]:sm["end"] + 1] if s != "awake") or 1
+    sleep_epochs = sum(1 for s in stages[sm["onset"]:sm["end"] + 1] if s in staging.SLEEP) or 1
     restless_frac = sm["restless"] / 30 / sleep_epochs
     subs = {
         "total_sleep": subscore_total_sleep(total_s),
@@ -451,6 +503,9 @@ def compute_night(con, axis, night, charging):
         "resp_n": len(resp),
         "beats_kept_pct": r(100.0 * len(beats) / len(raw_beats), 1) if raw_beats else None,
         "lead_min": feats["lead"] * staging.EPOCH_DS / 600,
+        "forced_awake_min": feats["forced"] * staging.EPOCH_DS / 600,
+        "off_min": feats["off"] * staging.EPOCH_DS / 600,
+        "ring_stop_unix": int(axis(night["raw_end_ds"])) if night.get("raw_end_ds") else None,
         "hr_bins_pct": r(bins_ok, 1),
         "temp_mean": r(temp_mean, 2),
         "temp_ecore": r(temp_ecore, 2),
@@ -524,6 +579,7 @@ SLEEP_COLS = [
     ("beats_kept_pct", "REAL"), ("lead_min", "REAL"), ("hr_bins_pct", "REAL"),
     ("hr_stable_at", "INTEGER"), ("temp_ecore", "REAL"), ("brief_hash", "TEXT"),
     ("timing_shift", "REAL"), ("timing_habit", "REAL"),
+    ("forced_awake_min", "REAL"), ("off_min", "REAL"), ("ring_stop_unix", "INTEGER"),
     ("input_hash", "TEXT"), ("ts", "INTEGER"),
 ]
 
@@ -1179,7 +1235,15 @@ def briefing_context(der, night, days=14):
     tags = [dict(zip(("jour", "type", "note"), t)) for t in der.execute(
         "SELECT day, kind, note FROM tags WHERE day>=? AND day<=? ORDER BY day",
         ((d0 - timedelta(days=2)).strftime("%Y-%m-%d"), (d0 - timedelta(days=1)).strftime("%Y-%m-%d")))]
-    ctx = {"nuit_a_resumer": _brief_night(nights[-1]),
+    cur = _brief_night(nights[-1])
+    if nights[-1].get("ring_stop_unix"):
+        cur["fin_de_nuit"] = (f"lever actif à {nights[-1]['wake_time']} (marche, activité soutenue) : nuit "
+                              "écourtée par un lever, pas un réveil spontané ; l'anneau prolongeait la fenêtre "
+                              f"jusqu'à {datetime.fromtimestamp(nights[-1]['ring_stop_unix']).strftime('%H:%M')}, "
+                              "période assise exclue du sommeil")
+    if nights[-1].get("off_min"):
+        cur["anneau_retire_non_mesure"] = _hmin(nights[-1]["off_min"] / 60)
+    ctx = {"nuit_a_resumer": cur,
            "comparaison_a_vos_references": reference_comparison(upto[-1]),
            "recuperation_du_jour": rec,
            "nuits_precedentes_pour_comparaison": [_brief_night(n) for n in nights[:-1]],
@@ -1242,6 +1306,9 @@ BRIEFING_SYSTEM = (
     "- score_sommeil et score_recuperation sont deux scores DISTINCTS ;\n"
     "- les stades (profond, REM, léger) sont des estimations peu fiables : ne les commentez que "
     "s'ils sont très atypiques, en le précisant ; ne les utilisez jamais pour expliquer la récupération ;\n"
+    "- si la nuit porte « fin_de_nuit » (lever actif), elle a été écourtée par un lever (réveil "
+    "contraint, départ) : dites-le simplement, sans y voir un trouble du sommeil ; « anneau_retire_non_mesure » "
+    "est du temps sans mesure, ni sommeil ni éveil ;\n"
     "- n'affirmez aucune cause : au plus des facteurs POSSIBLES cohérents avec les données ou le "
     "journal (si le journal mentionne une maladie, faites le lien avec prudence) ;\n"
     "- aucun diagnostic médical ;\n"
