@@ -1219,10 +1219,12 @@ REF_METRICS = (("fc_la_plus_basse_bpm", "hr_min", 1), ("fc_moyenne_sommeil_bpm",
                ("sommeil_total", "total", "h"), ("efficacite_pct", "efficiency", 1))
 
 
-def reference_comparison(night):
+def reference_comparison(night, values=False):
     """Valeur de la nuit vs ses références (nuits saines antérieures, ≤ 60 :
     les mêmes que le portail, cf. update_references), calculée ici : un petit
-    modèle se trompe dans les soustractions et les sens de variation."""
+    modèle se trompe dans les soustractions et les sens de variation.
+    values=True : forme numérique (durée en heures décimales sous `sommeil_total_h`,
+    la forme d'avant le 05/12/2026), réservée à l'empreinte du résumé."""
     refs = json.loads(night.get("ref_json") or "{}")
     out = {}
     for name, key, nd in REF_METRICS:
@@ -1230,7 +1232,9 @@ def reference_comparison(night):
         b = refs.get(key)
         if v is None or not b or b["n"] < 3:
             continue
-        if nd == "h":          # durées en h/min : un modèle lit 1,64 h comme « 1 h 64 »
+        if nd == "h" and values:
+            name, nd = name + "_h", 2
+        elif nd == "h":       # durées en h/min : un modèle lit 1,64 h comme « 1 h 64 »
             out[name] = {"nuit": _hmin(v), "reference": _hmin(b["mean"]),
                          "ecart": _hmin_signed(v - b["mean"]), "nuits_de_reference": b["n"]}
             continue
@@ -1239,10 +1243,11 @@ def reference_comparison(night):
     return out
 
 
-def briefing_context(der, night, days=14):
+def briefing_context(der, night, days=14, values=False):
     """Contexte du résumé : la nuit à résumer À PART des nuits de comparaison,
     contributeurs réduits à « nom → score » (un modèle de 4 milliards de
-    paramètres se perd sinon dans le JSON imbriqué)."""
+    paramètres se perd sinon dans le JSON imbriqué). values=True : comparaison
+    aux références en valeurs numériques (pour briefing_fingerprint seulement)."""
     upto = [n for n in nights_table(der) if n["night"] <= night]
     nights = upto[-days:]
     if not nights:
@@ -1280,7 +1285,7 @@ def briefing_context(der, night, days=14):
     if nights[-1].get("off_min"):
         cur["anneau_retire_non_mesure"] = _hmin(nights[-1]["off_min"] / 60)
     ctx = {"nuit_a_resumer": cur,
-           "comparaison_a_vos_references": reference_comparison(upto[-1]),
+           "comparaison_a_vos_references": reference_comparison(upto[-1], values=values),
            "recuperation_du_jour": rec,
            "nuits_precedentes_pour_comparaison": [_brief_night(n) for n in nights[:-1]],
            "journal_des_jours_precedant_la_nuit": tags}
@@ -1457,6 +1462,15 @@ def briefing_hash(ctx):
     return hashlib.sha1(json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def briefing_fingerprint(der, night):
+    """Empreinte du résumé de `night` (sleep_scores.brief_hash, llm_briefings.input_hash) :
+    la comparaison aux références y entre en VALEURS, pas sous la forme présentée au
+    modèle. Un changement de présentation (05/12/2026 : durées en « h min ») ne doit pas
+    marquer « données modifiées depuis » tous les résumés passés, ni faire réécrire le
+    dernier, alors qu'aucune valeur n'a changé : le badge doit rester un signal."""
+    return briefing_hash(briefing_context(der, night, values=True))
+
+
 def maybe_briefing(der, latest, now, upgrade_window_s=18 * 3600, log=print):
     """(Ré)écrit le résumé de la dernière nuit, une fois la nuit CLOSE (signe
     d'éveil observé après la fin de sa fenêtre, cf. night_closed) :
@@ -1467,7 +1481,7 @@ def maybe_briefing(der, latest, now, upgrade_window_s=18 * 3600, log=print):
     if latest.get("provisional"):
         return
     ctx = briefing_context(der, latest["night"])
-    h = briefing_hash(ctx)
+    h = briefing_fingerprint(der, latest["night"])
     last = der.execute("SELECT input_hash, model FROM llm_briefings WHERE night=? ORDER BY ts DESC LIMIT 1",
                        (latest["night"],)).fetchone()
     model = choose_model()
@@ -1546,7 +1560,7 @@ def run(db, derived, briefing=False, recompute_all=False, now=None, log=print):
     for (night,) in der.execute("SELECT DISTINCT night FROM llm_briefings").fetchall():
         if night in {n["night"] for n in nights}:
             der.execute("UPDATE sleep_scores SET brief_hash=? WHERE night=?",
-                        (briefing_hash(briefing_context(der, night)), night))
+                        (briefing_fingerprint(der, night), night))
     der.commit()
     if not nights_raw:
         log("nightly: aucune fenêtre de sommeil (bedtime_period) en base — rien à dériver")
