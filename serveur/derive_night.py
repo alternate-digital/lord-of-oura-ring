@@ -26,7 +26,8 @@ Définitions alignées sur la documentation Oura quand elle existe :
   « Readiness Score » ; optimal ≥ 6 h), MOYENNÉ sur les seuils +2, +3, +4 et
   +5 bpm. Le minimum est souvent un plateau atteint tard : avec un seuil
   unique (+3), 1 bpm de plus déplaçait l'indice jusqu'à 3,2 h (audit du
-  06/11/2026) ; avec la moyenne des seuils, 0,9 h au plus ;
+  06/11/2026) ; avec la moyenne des seuils, la sensibilité à +1 bpm sur les 4 seuils est de
+  0,9 h au plus (46 nuits) ;
 - horaire : la courbe du sous-score (100 jusqu'à un milieu de sommeil à
   02:40) est décalée selon le milieu de sommeil HABITUEL (médiane des nuits de
   référence, ≥ 14) au-delà de 03:30, de 2 h au plus — Oura ajuste lui aussi
@@ -291,12 +292,20 @@ def timing_shift(ref):
 
 # ---------------------------------------------------------------- nuit
 
-def night_input_hash(con, night):
+def night_input_hash(con, night, axis):
+    """Empreinte des entrées d'une nuit : fenêtre, nombre/dernier id des événements
+    lus (±1 h) ET axe horaire (échantillonné tous les 15 min sur la plage lue). De
+    nouvelles ancres time_sync, même hors de cette plage, déplacent l'axe (régression
+    locale) : sans lui, la production divergeait d'un recalcul complet (16 nuits sur
+    75 le 05/12/2026)."""
     s, e = night["start_ds"], night["end_ds"]
     cnt, mx = con.execute("SELECT COUNT(*), MAX(id) FROM events WHERE ring_timestamp>=?"
                           " AND ring_timestamp<?", (s - 36000, e + 36000)).fetchone()
     raw = night.get("raw_end_ds")          # fenêtre de l'anneau, si coupée à un lever
-    return hashlib.sha1(f"{VERSION}|{s}|{e}|{raw}|{cnt}|{mx}".encode()).hexdigest()[:16]
+    ax = [round(axis(x), 2) for x in range(s - 36000, e + 36000, 9000)]
+    ax += [round(axis(e + 36000), 2), round(axis.drift_s, 2)]
+    ax_h = hashlib.sha1(json.dumps(ax).encode()).hexdigest()[:8]
+    return hashlib.sha1(f"{VERSION}|{s}|{e}|{raw}|{cnt}|{mx}|{ax_h}".encode()).hexdigest()[:16]
 
 
 SKIN_OFF_C = 30.0                # peau sous 30 °C : anneau retiré (même seuil que la grille d'activité)
@@ -533,14 +542,26 @@ def night_closed(con, axis, night, now):
     """La nuit est-elle terminée ? → (bool, motif). Signe d'éveil APRÈS la fin
     de la fenêtre, parmi les données captées à `now` : reprise des mesures de
     FC de jour (tag 128, suspendues pendant le sommeil) ou de l'activité
-    (≥ 10 min à ≥ 1,5 MET). Sans aucun signe (téléphone muet), repli à fin + 6 h."""
+    (≥ 10 min à ≥ 1,5 MET). Un signe ne compte que sur une minute SANS donnée du
+    mode sommeil (tag 114/96) : la fenêtre de l'anneau, révisée au fil de la
+    nuit, peut finir avant le vrai réveil, et des tag 128 émis pendant le
+    sommeil (nuits du 07/11 et du 24/11/2026) la déclaraient close à tort.
+    Sans aucun signe (téléphone muet), repli à fin + 6 h."""
     end = night["end_unix"]
+    asleep = set()                       # minutes (unix) où le mode sommeil mesure encore
+    for tag in (oc.T_ACM, oc.T_IBI):
+        for rt, cap in oc.rows(con, "SELECT ring_timestamp, captured_unix FROM events WHERE tag=?"
+                                    " AND captured_unix>=? AND captured_unix<=?",
+                               (tag, int(end) - 3600, int(now))):
+            t = axis(rt, cap)
+            if t is not None and t >= end - 3600:
+                asleep.add(int(t // 60))
     hr = 0
     for rt, cap in oc.rows(con, "SELECT ring_timestamp, captured_unix FROM events WHERE tag=?"
                                 " AND captured_unix>=? AND captured_unix<=?",
                            (oc.T_GREEN_IBI, int(end) - 3600, int(now))):
         t = axis(rt, cap)
-        if t is not None and t > end + 300:
+        if t is not None and t > end + 300 and int(t // 60) not in asleep:
             hr += 1
     if hr >= CLOSE_HR_MEASURES:
         return True, "FC de jour reprise"
@@ -552,8 +573,12 @@ def night_closed(con, axis, night, now):
         t_end = axis(rt, cap)
         if t_end is None:
             continue
-        met += sum(1 for k, v in enumerate(vals)
-                   if v is not None and v >= 1.5 and t_end - (len(vals) - k) * oc.MET_BIN_S >= end)
+        for k, v in enumerate(vals):
+            if v is None or v < 1.5:
+                continue
+            t_bin = t_end - (len(vals) - k) * oc.MET_BIN_S
+            if t_bin >= end and int(t_bin // 60) not in asleep:
+                met += 1
     if met >= CLOSE_MET_MIN:
         return True, "activité reprise"
     if now - end >= CLOSE_FALLBACK_S:
@@ -1055,8 +1080,9 @@ def activity_contributors(day, activity):
     return (round(statistics.fmean(sc)) if len(sc) >= 5 else None), c
 
 
-def update_activity(con, der, axis, nights, charging, recompute_all, now, rests=()):
-    """nights : lignes de sleep_scores (fenêtres et sommeil mesuré)."""
+def update_activity(con, der, axis, nights, charging, recompute_all, now, rests=(), force_days=()):
+    """nights : lignes de sleep_scores (fenêtres et sommeil mesuré). force_days :
+    jours à recalculer (nuits dont l'axe horaire ou les données ont changé)."""
     known = {x[0]: x[1] for x in der.execute("SELECT day, partial FROM activity_daily")}
     first = con.execute("SELECT MIN(captured_unix) FROM events WHERE tag=?", (oc.T_ACTIVITY,)).fetchone()[0]
     if not first:
@@ -1071,7 +1097,7 @@ def update_activity(con, der, axis, nights, charging, recompute_all, now, rests=
     cols = ("day", *ACTIVITY_COLS, "ts")
     while d <= today:
         day = d.strftime("%Y-%m-%d")
-        if recompute_all or day not in known or known[day] or (today - d).days <= 1:
+        if recompute_all or day not in known or known[day] or (today - d).days <= 1 or day in force_days:
             a = compute_activity_day(con, axis, day, night_w, rest_w, charging, weight, now, bmr, removals)
             a["ts"] = now
             der.execute("INSERT OR REPLACE INTO activity_daily (%s) VALUES (%s)"
@@ -1164,6 +1190,12 @@ def _hmin(h):
     return f"{m // 60} h {m % 60:02d}"
 
 
+def _hmin_signed(h):
+    """Écart de durée signé en h/min (« +1 h 08 », « −1 h 25 ») : _hmin est faux
+    pour une valeur négative (−85 // 60)."""
+    m = int(round(h * 60))
+    return ("+" if m > 0 else "−" if m < 0 else "") + _hmin(abs(m) / 60)
+
 def _brief_night(n):
     """Durées déjà formatées (« 7 h 13 ») : en heures décimales, le modèle lit
     7,22 h comme « 7 h 22 »."""
@@ -1184,7 +1216,7 @@ def _brief_night(n):
 
 REF_METRICS = (("fc_la_plus_basse_bpm", "hr_min", 1), ("fc_moyenne_sommeil_bpm", "hr_mean", 1),
                ("hrv_moyen_ms", "hrv_rmssd", 0), ("respiration_par_min_experimental", "resp_rate", 1),
-               ("sommeil_total_h", "total", 2), ("efficacite_pct", "efficiency", 1))
+               ("sommeil_total", "total", "h"), ("efficacite_pct", "efficiency", 1))
 
 
 def reference_comparison(night):
@@ -1197,6 +1229,10 @@ def reference_comparison(night):
         v = night.get(key)
         b = refs.get(key)
         if v is None or not b or b["n"] < 3:
+            continue
+        if nd == "h":          # durées en h/min : un modèle lit 1,64 h comme « 1 h 64 »
+            out[name] = {"nuit": _hmin(v), "reference": _hmin(b["mean"]),
+                         "ecart": _hmin_signed(v - b["mean"]), "nuits_de_reference": b["n"]}
             continue
         out[name] = {"nuit": round(v, nd), "reference": round(b["mean"], nd),
                      "ecart": round(v - b["mean"], nd), "nuits_de_reference": b["n"]}
@@ -1279,7 +1315,8 @@ def unverified_numbers(text, ctx_json):
             for x in v:
                 walk(x, key)
     walk(json.loads(ctx_json))
-    bad = []
+    bad = [m.group(0) for m in re.finditer(r"\b\d{1,2}\s?h\s?(\d{2})\b", text)
+           if int(m.group(1)) >= 60]          # durée impossible (« 6 h 71 ») : 1,64 h lu comme des minutes
     for m in re.findall(r"(?<![\w.,])\d+(?:[.,]\d+)?", text):
         x = float(m.replace(",", "."))
         if x in allowed or round(x) in allowed and x == round(x) or round(x, 1) in allowed:
@@ -1318,6 +1355,7 @@ BRIEFING_SYSTEM = (
     "- si les signes de tension sont 'marqués', conseillez du repos, de noter les symptômes et de "
     "mesurer sa température avec un thermomètre en cas de malaise ; consulter un médecin si cela "
     "persiste ou en cas de symptômes inquiétants (douleur thoracique, essoufflement : 15 ou 112) ;\n"
+    "- écrivez les décimales avec une virgule (94,3 %), jamais avec un point ;\n"
     "- ton factuel et bienveillant, sans dramatiser ni rassurer à l'excès."
 )
 
@@ -1464,12 +1502,20 @@ def run(db, derived, briefing=False, recompute_all=False, now=None, log=print):
             der.execute(f"DELETE FROM {tab} WHERE {'day' if tab == 'readiness' else 'night'}=?", (night,))
         log(f"nightly: nuit {night} retirée (plus de fenêtre de sommeil correspondante)")
 
+    old_span = {x[0]: (x[1], x[2]) for x in der.execute("SELECT night, start_unix, stop_unix FROM sleep_scores")}
+    force_days = set()               # jours d'activité touchés par une nuit recalculée
     for n in nights_raw:
-        h = night_input_hash(con, n)
+        h = night_input_hash(con, n, axis)
         if not recompute_all and stored.get(n["night"], (None, None))[0] == h:
             continue
         row = compute_night(con, axis, n, charging)
         write_night(der, row, h)
+        for a, b in (old_span.get(n["night"]) or (None, None), (row["start_unix"], row["stop_unix"])):
+            if a and b:
+                d0, d1 = datetime.strptime(oc.activity_day(a), "%Y-%m-%d"), datetime.strptime(oc.activity_day(b), "%Y-%m-%d")
+                while d0 <= d1:
+                    force_days.add(d0.strftime("%Y-%m-%d"))
+                    d0 += timedelta(days=1)
         log(f"nightly: nuit {row['night']} — score avant horaire ajusté {row['score']} ({row['total']} h, "
             f"profond {row['deep']} h, REM {row['rem']} h, eff {row['efficiency']} %, "
             f"FC basse {row['hr_min']}, HRV {row['hrv_rmssd']}, resp {row['resp_rate']}, axe {row['axis_mode']})")
@@ -1489,7 +1535,7 @@ def run(db, derived, briefing=False, recompute_all=False, now=None, log=print):
     update_references(der, nights)
     update_baselines(der, nights, now)
     rests = oc.rest_periods(con, axis, nights_raw)
-    activity = update_activity(con, der, axis, nights, charging, recompute_all, now, rests)
+    activity = update_activity(con, der, axis, nights, charging, recompute_all, now, rests, force_days)
     update_readiness(der, nights, activity, now)
     update_rests(con, der, nights_raw, nights, rests, now)
     der.commit()

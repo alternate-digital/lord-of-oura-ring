@@ -164,7 +164,8 @@ def _robust_local_offset(anchors, k):
     """Décalage (unix − rt/10) estimé au point k (s d'anneau) : régression
     locale tricube, une passe de repondération bicarrée contre les ancres
     aberrantes. Les ancres time_sync sont bruitées (±100–200 s) alors que
-    l'horloge de l'anneau est stable (~130 ppm) : lisser est légitime."""
+    l'horloge de l'anneau est stable (~34 ppm, ~0,12 s/h, mesuré le 05/12/2026
+    sur 1 551 ancres) : lisser est légitime."""
     near = sorted(anchors, key=lambda a: abs(a[0] - k))
     sel = [a for a in near if abs(a[0] - k) <= FIT_HALF_WINDOW_S]
     if len(sel) < FIT_MIN_ANCHORS:
@@ -192,7 +193,7 @@ class TimeAxis:
     - Par epoch de démarrage : ancres time_sync (tag 66) lissées par régression
       locale robuste → courbe monotone, interpolée entre nœuds de 30 min.
       Avant la première ancre d'un epoch, extrapolation par le premier nœud
-      (l'horloge de l'anneau dérive de ~0,5 s/h).
+      (l'horloge de l'anneau dérive de ~0,12 s/h, ~34 ppm).
     - Epoch sans ancre : ancrage sur l'heure de capture (port epoch_time.py).
     - L'ancre porte l'horloge de l'hôte BLE : si elle s'écarte de plus de
       15 min de l'heure de capture du dernier événement, l'axe est recalé.
@@ -654,7 +655,9 @@ def activity_minutes(con, axis, t0, t1):
     step counts »). C'est très probablement le nombre de pas de la fenêtre :
     HYPOTHÈSE non validée par une marche comptée, affichée comme telle. Il est
     réparti sur les minutes de l'événement au prorata de (MET − 1)+, ou
-    uniformément si toutes sont au repos."""
+    uniformément si toutes sont au repos. Si deux bins tombent dans la même minute
+    (événements consécutifs qui se chevauchent de moins d'1 min), les pas sont
+    additionnés et le MET est celui du dernier bin."""
     out = {}
     s_ds = axis.to_ds(t0 - 3600)
     e_ds = axis.to_ds(t1 + 3600)
@@ -676,7 +679,9 @@ def activity_minutes(con, axis, t0, t1):
             t = end - (n - i) * MET_BIN_S
             if t0 <= t < t1 and v is not None:
                 share = steps * (w[i] / tot if tot > 0 else 1.0 / n)
-                out[int(t // 60) * 60] = {"met": float(v), "steps": share}
+                k = int(t // 60) * 60
+                d = out.get(k)       # deux événements peuvent se partager une minute : pas cumulés
+                out[k] = {"met": float(v), "steps": share + (d["steps"] if d else 0.0)}
     return out
 
 
