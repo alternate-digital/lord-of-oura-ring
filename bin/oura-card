@@ -1,0 +1,58 @@
+#!/bin/bash
+# Ring infographic -> PNG (AntV Infographic in headless Chrome, no network).
+#   bin/oura-card day|week|stress [DATE]  - prints the PNG path; no data - exit 3; error - 2 (kind) / 1.
+# JSON comes from `python -m ru.infographic` in the oura-web container. For tests:
+#   OURA_CARD_JSON_CMD - command that prints JSON instead of the container; OURA_CARD_OUT - PNG directory
+#   (default ~/.local/state/oura/cards); OURA_CARD_NETLOG - Chrome network log file.
+set -u
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+SRC=$HERE/infographic
+kind=${1:-}
+case $kind in day|week|stress) ;; *) echo "usage: oura-card day|week|stress [DATE]" >&2; exit 2 ;; esac
+# default date: "today" in the server container's time zone (TZ of oura-web), else the host's
+day=${2:-$(docker exec oura-web date +%F 2>/dev/null || date +%F)}
+[[ $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "error: date $day" >&2; exit 2; }
+out_dir=${OURA_CARD_OUT:-$HOME/.local/state/oura/cards}
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+
+if [ -n "${OURA_CARD_JSON_CMD:-}" ]; then
+  bash -c "$OURA_CARD_JSON_CMD" oura-card "$kind" "$day" >"$T/card.json" || exit 1
+else
+  docker exec -i oura-web python -m ru.infographic "$kind" "$day" >"$T/card.json" || exit 1
+fi
+height=$(python3 -I - "$T/card.json" "$T/data.js" <<'PY'
+import json, sys
+c = json.load(open(sys.argv[1], encoding="utf-8"))
+if not c.get("blocks"):
+    sys.exit(3)
+h = int(c["height"])
+if not 100 <= h <= 10000:
+    sys.exit(1)
+open(sys.argv[2], "w", encoding="utf-8").write("window.CARD = " + json.dumps(c, ensure_ascii=True) + ";\n")
+print(h)
+PY
+) || { rc=$?; [ "$rc" = 3 ] && echo "no data" >&2; exit "$rc"; }
+
+mkdir -p "$T/page/vendor" "$out_dir"
+cp "$SRC/card.html" "$SRC/card.js" "$T/page/"
+cp "$SRC/vendor/infographic.min.js" "$T/page/vendor/"
+mv "$T/data.js" "$T/page/"
+png=$out_dir/oura-$kind-$day.png
+net=()
+[ -n "${OURA_CARD_NETLOG:-}" ] && net=(--log-net-log="$OURA_CARD_NETLOG")
+"$HOME/.local/bin/chrome" --headless=new --disable-gpu --hide-scrollbars --no-first-run \
+  --disable-background-networking --disable-component-update --disable-sync --disable-extensions \
+  --disable-default-apps --disable-domain-reliability --no-pings --disable-client-side-phishing-detection \
+  --disable-component-extensions-with-background-pages --no-default-browser-check --bwsi \
+  --disable-features=Translate,OptimizationHints,MediaRouter,SpellCheck,AutofillServerCommunication,NetworkTimeServiceQuerying,SigninInterceptBubble \
+  --user-data-dir="$T/profile" --host-resolver-rules="MAP * ~NOTFOUND" "${net[@]}" \
+  --window-size=900,"$height" --virtual-time-budget=5000 --screenshot="$png.tmp.png" \
+  "file://$T/page/card.html" >"$T/chrome.log" 2>&1
+if [ ! -s "$png.tmp.png" ]; then
+  echo "error: Chrome produced no screenshot" >&2
+  tail -5 "$T/chrome.log" >&2
+  exit 1
+fi
+mv "$png.tmp.png" "$png"
+echo "$png"

@@ -1,9 +1,15 @@
 package io.github.paindespik.ourascan
 
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.Context
-import android.util.Base64
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -42,6 +48,7 @@ object Pusher {
      * plusieurs heures de retard.
      */
     suspend fun pushPending(ctx: Context, cursor: Long): String {
+        if (ServerPrefs.load(ctx) == null) return NOT_CONFIGURED
         val prefs = ctx.getSharedPreferences("oura", Context.MODE_PRIVATE)
         var mark = prefs.getLong("push_mark", 0L)
         var total = 0
@@ -63,6 +70,266 @@ object Pusher {
         return if (total == 0) "rien à envoyer" else "push OK ($total événements, repère $mark)"
     }
 
+    /** Статус отправки, когда адрес или токен сервера не заданы в настройках. */
+    const val NOT_CONFIGURED = "server not configured"
+
+    /** Запрос к серверу из настроек: адрес + путь и заголовок X-Oura-Token. */
+    internal fun request(server: Server, path: String): Request.Builder =
+        Request.Builder().url(server.url + path).header("X-Oura-Token", server.token)
+
+    private const val SCREEN_LOOKBACK_MS = 3 * 24 * 3600_000L   // UsageStats хранит события несколько дней
+    private const val SCREEN_ON_MARGIN_MS = 12 * 3600_000L      // чтобы найти ON до начала окна
+    private const val SCREEN_MAX = 5000                          // предел сервера на запрос
+    private const val SCREEN_MAX_S = 24 * 3600L                  // сервер не принимает интервал > 24 ч
+
+    /** События экрана (ON/OFF) из UsageStatsManager; без доступа к истории — пусто. */
+    private fun screenEvents(ctx: Context, fromMs: Long, toMs: Long): List<Pair<Long, Int>> {
+        val usm = ctx.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager ?: return emptyList()
+        val out = mutableListOf<Pair<Long, Int>>()
+        val ev = runCatching { usm.queryEvents(fromMs, toMs) }.getOrNull() ?: return out
+        val e = UsageEvents.Event()
+        while (ev.hasNextEvent()) {
+            ev.getNextEvent(e)
+            if (e.eventType == EV_SCREEN_ON || e.eventType == EV_SCREEN_OFF) out.add(e.timeStamp to e.eventType)
+        }
+        return out
+    }
+
+    /**
+     * POST /ingest/phone: закрытые интервалы экрана после `last_screen_sent` и заряд кольца.
+     * Репер `last_screen_sent` (мс) двигается только после ответа сервера.
+     */
+    suspend fun pushPhone(ctx: Context, batteryPct: Int?): String = withContext(Dispatchers.IO) {
+        val server = ServerPrefs.load(ctx) ?: return@withContext NOT_CONFIGURED
+        val prefs = ctx.getSharedPreferences("oura", Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        val since = maxOf(prefs.getLong("last_screen_sent", 0L), now - SCREEN_LOOKBACK_MS)
+        val intervals = screenIntervals(screenEvents(ctx, since - SCREEN_ON_MARGIN_MS, now), since, now)
+            .filter { it.second - it.first <= SCREEN_MAX_S }
+            .take(SCREEN_MAX)
+        val screen = JSONArray()
+        intervals.forEach { screen.put(JSONObject().put("start_unix", it.first).put("end_unix", it.second)) }
+        // шагомер телефона: прирост с прошлого замера → очередь до ответа сервера
+        val stepQueue = sampleSteps(ctx, prefs)
+        val steps = JSONArray()
+        stepQueue.forEach { steps.put(JSONObject().put("start_unix", it.first).put("end_unix", it.second).put("steps", it.third)) }
+        val payload = JSONObject()
+            .put("screen", screen)
+            .put("steps", steps)
+            .put("ring_battery_pct", batteryPct ?: JSONObject.NULL)
+            .put("captured_unix", now / 1000)
+            .toString()
+        val req = request(server, Config.PHONE_PATH)
+            .post(payload.toRequestBody("application/json".toMediaType()))
+            .build()
+        try {
+            client.newCall(req).execute().use { r ->
+                val body = r.body?.string()?.take(300) ?: ""
+                if (r.isSuccessful && body.contains("\"screen_added\"")) {
+                    intervals.lastOrNull()?.let { prefs.edit().putLong("last_screen_sent", it.second * 1000).apply() }
+                    if (body.contains("\"steps_added\"")) stepLock.withLock {
+                        val left = dropSent(decodeStepQueue(prefs.getString("steps_queue", null)), stepQueue)
+                        prefs.edit().putString("steps_queue", encodeStepQueue(left)).apply()
+                    }
+                    Log.i(TAG, "phone OK: $body")
+                    return@withContext L10n.t("push.ok", intervals.size, stepQueue.sumOf { it.third }, batteryPct?.toString() ?: "—")
+                }
+                Log.w(TAG, "phone KO: HTTP ${r.code} $body")
+                return@withContext L10n.t("push.http", r.code)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "phone exception: $e")
+            L10n.t("push.err", e.toString())
+        }
+    }
+
+    /** Замеры из окна приложения и из цикла синхронизации не должны перетирать очередь друг друга. */
+    private val stepLock = Mutex()
+
+    /**
+     * Замер шагомера, пока окно приложения на экране: Android (9+) не отдаёт события шагомера
+     * приложению в фоне, а цикл синхронизации — фоновая работа; без этого замера интервалов нет.
+     */
+    fun recordStepsAsync(ctx: Context) {
+        val app = ctx.applicationContext
+        stepScope.launch { runCatching { sampleSteps(app, app.getSharedPreferences("oura", Context.MODE_PRIVATE)) } }
+    }
+    private val stepScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** Замер TYPE_STEP_COUNTER; новый интервал — в очередь `steps_queue` (prefs), вернуть всю очередь. */
+    private suspend fun sampleSteps(ctx: Context, prefs: android.content.SharedPreferences): List<Triple<Long, Long, Long>> {
+        val cur = StepSensor.read(ctx)
+        return stepLock.withLock { addSample(prefs, cur) }
+    }
+
+    private fun addSample(prefs: android.content.SharedPreferences, cur: StepSample?): List<Triple<Long, Long, Long>> {
+        var queue = decodeStepQueue(prefs.getString("steps_queue", null))
+        if (cur == null) return queue
+        val prev = if (prefs.contains("step_prev_ms")) StepSample(prefs.getLong("step_prev_ms", 0), prefs.getLong("step_prev_count", 0)) else null
+        // параллельный замер успел записать более поздний — этот устарел, базу не откатываем
+        if (prev != null && cur.atMs <= prev.atMs) return queue
+        stepInterval(prev, cur)?.let { queue = capStepQueue(queue + it) }
+        prefs.edit().putLong("step_prev_ms", cur.atMs).putLong("step_prev_count", cur.count)
+            .putString("steps_queue", encodeStepQueue(queue)).apply()
+        return queue
+    }
+
+    /** Пересчёт ночи на сервере может идти дольше обычного запроса. */
+    private val slowClient by lazy { client.newBuilder().readTimeout(180, TimeUnit.SECONDS).build() }
+    /** Треки восстановления — десятки МБ: таймаут на чтение блока, не на весь файл. */
+    private val trackClient by lazy { client.newBuilder().readTimeout(120, TimeUnit.SECONDS).build() }
+
+    /** POST /ingest/diary: ответы вечернего дневника (Diary.body). true — сервер принял (2xx с "answered"). */
+    suspend fun postDiary(ctx: Context, body: String): Boolean = withContext(Dispatchers.IO) {
+        val server = ServerPrefs.load(ctx) ?: return@withContext false
+        val req = request(server, Config.DIARY_PATH)
+            .post(body.toRequestBody("application/json".toMediaType()))
+            .build()
+        try {
+            client.newCall(req).execute().use { r ->
+                val resp = r.body?.string()?.take(300) ?: ""
+                if (r.isSuccessful && resp.contains("\"answered\"")) return@withContext true
+                Log.w(TAG, "diary KO: HTTP ${r.code} $resp")
+                false
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "diary exception: $e")
+            false
+        }
+    }
+
+    /** GET /ingest/today; ответ, который разобрался, — в prefs `today_json`/`today_at`. null — сбой. */
+    suspend fun fetchToday(ctx: Context): String? = today(ctx, refresh = false)
+
+    /** POST /ingest/refresh: пересчёт ночи на сервере, затем тот же JSON. */
+    suspend fun refreshToday(ctx: Context): String? = today(ctx, refresh = true)
+
+    private suspend fun today(ctx: Context, refresh: Boolean): String? = withContext(Dispatchers.IO) {
+        val server = ServerPrefs.load(ctx) ?: return@withContext null
+        val b = request(server, if (refresh) Config.REFRESH_PATH else Config.TODAY_PATH)
+        val req = (if (refresh) b.post(ByteArray(0).toRequestBody(null)) else b.get()).build()
+        try {
+            (if (refresh) slowClient else client).newCall(req).execute().use { r ->
+                val body = r.body?.string() ?: ""
+                if (r.isSuccessful && TodayParser.parse(body) != null) {
+                    ctx.getSharedPreferences("oura", Context.MODE_PRIVATE).edit()
+                        .putString("today_json", body)
+                        .putLong("today_at", System.currentTimeMillis())
+                        .apply()
+                    return@withContext body
+                }
+                Log.w(TAG, "today KO: HTTP ${r.code} ${body.take(200)}")
+                null
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "today exception: $e")
+            null
+        }
+    }
+
+    /**
+     * MP3 комментария [id] в cacheDir (voice-<id>.mp3); уже скачанный — сразу.
+     * Не MP3 / HTTP-ошибка / сбой сети — null, в кэше ничего не остаётся.
+     */
+    suspend fun fetchVoice(ctx: Context, id: Long): java.io.File? = withContext(Dispatchers.IO) {
+        val dst = java.io.File(ctx.cacheDir, VoiceNotice.fileName(id))
+        if (dst.length() > 0) return@withContext dst
+        val part = java.io.File(ctx.cacheDir, VoiceNotice.fileName(id) + ".part")
+        val server = ServerPrefs.load(ctx) ?: return@withContext null
+        val req = request(server, Config.VOICE_PATH + id).get().build()
+        try {
+            client.newCall(req).execute().use { r ->
+                val body = r.body
+                if (!r.isSuccessful || body == null) {
+                    Log.w(TAG, "voice $id KO: HTTP ${r.code}")
+                    return@withContext null
+                }
+                var total = 0L
+                var head = ByteArray(0)
+                body.byteStream().use { inp ->
+                    part.outputStream().use { out ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val n = inp.read(buf)
+                            if (n < 0) break
+                            if (head.size < 3) head += buf.copyOf(minOf(n, 3 - head.size))
+                            total += n
+                            if (total > VoiceNotice.MAX_BYTES) throw java.io.IOException("response too large")
+                            out.write(buf, 0, n)
+                        }
+                    }
+                }
+                if (total == 0L || !VoiceNotice.isMp3(head)) throw java.io.IOException("not an MP3")
+                if (!part.renameTo(dst)) throw java.io.IOException("rename")
+                dst
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "voice $id exception: $e")
+            part.delete()
+            dst.delete()
+            null
+        }
+    }
+
+    /**
+     * Трек «Восстановления» в filesDir/recovery: уже есть с нужным размером — сразу файл.
+     * Качает в .part, проверяет размер и sha256, переименовывает; progress — 0..100.
+     * Сбой — null, недокачанное удаляется.
+     */
+    suspend fun fetchTrack(ctx: Context, t: Track, progress: (Int) -> Unit): java.io.File? = withContext(Dispatchers.IO) {
+        val dir = java.io.File(ctx.filesDir, Recovery.DIR).apply { mkdirs() }
+        val dst = java.io.File(dir, Recovery.fileName(t))
+        if (dst.length() == t.size) return@withContext dst
+        val part = java.io.File(dir, Recovery.fileName(t) + ".part")
+        val server = ServerPrefs.load(ctx) ?: return@withContext null
+        val req = request(server, Config.RECOVERY_PATH + t.id).get().build()
+        try {
+            trackClient.newCall(req).execute().use { r ->
+                val body = r.body
+                if (!r.isSuccessful || body == null) {
+                    Log.w(TAG, "recovery ${t.id} KO: HTTP ${r.code}")
+                    return@withContext null
+                }
+                var total = 0L
+                var last = -1
+                body.byteStream().use { inp ->
+                    part.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = inp.read(buf)
+                            if (n < 0) break
+                            total += n
+                            if (total > t.size) throw java.io.IOException("larger than declared")
+                            out.write(buf, 0, n)
+                            val pct = (total * 100 / t.size).toInt()
+                            if (pct != last) { last = pct; progress(pct) }
+                        }
+                    }
+                }
+                if (total != t.size) throw java.io.IOException("size $total ≠ ${t.size}")
+                if (Recovery.sha256Hex(part) != t.sha256) throw java.io.IOException("sha256 mismatch")
+                dst.delete()
+                if (!part.renameTo(dst)) throw java.io.IOException("rename")
+                dst
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "recovery ${t.id} exception: $e")
+            part.delete()
+            null
+        }
+    }
+
+    /**
+     * Удалить из filesDir/recovery файлы, которых нет в списке треков (список пуст — не трогаем: сбой сервера).
+     * keep — имена, которые сейчас нужны (идущие загрузки .part).
+     */
+    fun cleanTracks(ctx: Context, tracks: List<Track>, keep: Set<String> = emptySet()) {
+        if (tracks.isEmpty()) return
+        val dir = java.io.File(ctx.filesDir, Recovery.DIR)
+        val names = dir.list()?.toList() ?: return
+        for (n in Recovery.stale(names, tracks)) if (n !in keep) java.io.File(dir, n).delete()
+    }
+
     private const val BATCH = 2000
     private const val MAX_LOTS = 40   // 80 000 événements par cycle au maximum
 
@@ -74,11 +341,8 @@ object Pusher {
             .put("pushed_unix", System.currentTimeMillis() / 1000)
             .put("events", JSONArray(eventsJson))
             .toString()
-        val cred = Base64.encodeToString("${Config.WEB_USER}:${Config.WEB_PASS}".toByteArray(), Base64.NO_WRAP)
-        val req = Request.Builder()
-            .url(Config.SERVER + Config.INGEST_PATH)
-            .header("Authorization", "Basic $cred")
-            .header("X-Oura-Token", Config.PHONE_TOKEN)
+        val server = ServerPrefs.load(ctx) ?: return@withContext NOT_CONFIGURED
+        val req = request(server, Config.INGEST_PATH)
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
         var lastErr = ""

@@ -1,0 +1,48 @@
+#!/usr/bin/python3 -I
+"""Ответ голосом в открытый разговор «восьмёрки»: oura-say "<текст>" или текст в stdin.
+Демон oura-talkd озвучивает Silero по предложениям и шлёт звук в приложение;
+команда ждёт, пока уйдёт последнее предложение.
+Коды: 0 — озвучено; 2 — пусто; 3 — цифры или латиница (написать словами); 4 — разговора нет."""
+import json, os, socket, struct, sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+SOCK = os.environ.get("OURA_TALK_SOCK", os.path.join(ROOT, "data", "talk", "talkd.sock"))
+WAIT = 600  # с: длинный ответ синтезируется по предложениям
+
+
+def recv_exact(s, n):
+    b = b""
+    while len(b) < n:
+        c = s.recv(n - len(b))
+        if not c:
+            raise ConnectionError("eof")
+        b += c
+    return b
+
+
+def main():
+    text = " ".join(sys.argv[1:]) if len(sys.argv) > 1 else sys.stdin.read()
+    text = text.strip()
+    if not text:
+        print("oura-say: пустой текст", file=sys.stderr)
+        return 2
+    body = json.dumps({"say": text}, ensure_ascii=False).encode()
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(WAIT)
+            s.connect(SOCK)
+            s.sendall(b"J" + struct.pack(">I", len(body)) + body)
+            hdr = recv_exact(s, 5)
+            code = json.loads(recv_exact(s, struct.unpack(">I", hdr[1:])[0]))["code"]
+    except (OSError, ValueError, KeyError) as e:
+        print(f"oura-say: разговора нет ({e.__class__.__name__})", file=sys.stderr)
+        return 4
+    if code == 3:
+        print("oura-say: цифры или латиница — напиши словами по-русски", file=sys.stderr)
+    elif code == 4:
+        print("oura-say: разговора нет — ответь в Telegram", file=sys.stderr)
+    return int(code)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

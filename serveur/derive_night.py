@@ -304,8 +304,12 @@ def night_input_hash(con, night, axis):
     raw = night.get("raw_end_ds")          # fenêtre de l'anneau, si coupée à un lever
     ax = [round(axis(x), 2) for x in range(s - 36000, e + 36000, 9000)]
     ax += [round(axis(e + 36000), 2), round(axis.drift_s, 2)]
-    ax_h = hashlib.sha1(json.dumps(ax).encode()).hexdigest()[:8]
-    return hashlib.sha1(f"{VERSION}|{s}|{e}|{raw}|{cnt}|{mx}|{ax_h}".encode()).hexdigest()[:16]
+    # SHA-1 is a cache key here (usedforsecurity=False), not a security primitive
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+    ax_h = hashlib.sha1(json.dumps(ax).encode(), usedforsecurity=False).hexdigest()[:8]
+    # SHA-1 is a cache key here (usedforsecurity=False), not a security primitive
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+    return hashlib.sha1(f"{VERSION}|{s}|{e}|{raw}|{cnt}|{mx}|{ax_h}".encode(), usedforsecurity=False).hexdigest()[:16]
 
 
 SKIN_OFF_C = 30.0                # peau sous 30 °C : anneau retiré (même seuil que la grille d'activité)
@@ -610,11 +614,15 @@ SLEEP_COLS = [
 
 
 def ensure_schema(con):
+    # identifiers are code constants; values are bound parameters
+    # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
     con.execute("CREATE TABLE IF NOT EXISTS sleep_scores (%s)"
                 % ", ".join(f"{c} {t}" for c, t in SLEEP_COLS))
     have = {x[1] for x in con.execute("PRAGMA table_info(sleep_scores)")}
     for c, t in SLEEP_COLS:
         if c not in have:
+            # identifiers are code constants; values are bound parameters
+            # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
             con.execute(f"ALTER TABLE sleep_scores ADD COLUMN {c} {t.replace(' PRIMARY KEY', '')}")
     con.executescript("""
         CREATE TABLE IF NOT EXISTS night_staging (
@@ -650,13 +658,19 @@ def ensure_schema(con):
                           ("readiness", "sleep_debt_h", "REAL"), ("readiness", "sleep_debt_n", "INTEGER"),
                           ("readiness", "sleep_need_h", "REAL"),
                           *(("activity_daily", c, t) for c, t in ACTIVITY_EXTRA_COLS)):
+        # identifiers are code constants; values are bound parameters
+        # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
         if col not in {x[1] for x in con.execute(f"PRAGMA table_info({tab})")}:
+            # identifiers are code constants; values are bound parameters
+            # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
             con.execute(f"ALTER TABLE {tab} ADD COLUMN {col} {typ}")
 
 
 def write_night(con, row, input_hash):
     cols = [c for c, _ in SLEEP_COLS if c != "input_hash"]
     vals = [row.get(c) for c in cols] + [input_hash]
+    # identifiers are code constants; values are bound parameters
+    # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
     con.execute("INSERT OR REPLACE INTO sleep_scores (%s, input_hash) VALUES (%s)"
                 % (", ".join(cols), ", ".join("?" * len(vals))), vals)
     con.execute("DELETE FROM night_staging WHERE night=?", (row["night"],))
@@ -921,7 +935,9 @@ ACTIVITY_EXTRA_COLS = (("awake_min", "INTEGER"), ("in_bed_min", "INTEGER"), ("no
                        ("steps", "INTEGER"), ("bmr_kcal", "REAL"), ("total_kcal", "REAL"),
                        ("hr_day_n", "INTEGER"), ("hr_day_rest", "REAL"), ("hr_day_mean", "REAL"),
                        ("hr_day_max", "REAL"), ("met_cover_pct", "REAL"), ("charge_min", "INTEGER"),
-                       ("rest_min", "INTEGER"))
+                       ("rest_min", "INTEGER"), ("steps_phone", "INTEGER"),
+                       # автокалибровка шагов кольца (08.12): k и пары телефон/кольцо дня
+                       ("steps_k", "REAL"), ("calib_phone", "INTEGER"), ("calib_ring", "INTEGER"))
 ACTIVITY_COLS = ("worn_min", "sleep_min", "inactive_min", "low_min", "medium_min", "high_min",
                  "met_min_mh", "sedentary_bouts", "active_kcal", "easy_day", "partial",
                  *(c for c, _ in ACTIVITY_EXTRA_COLS))
@@ -983,7 +999,7 @@ def sedentary_bouts(grid):
 
 
 def compute_activity_day(con, axis, day, nights, rests, charging_ds, weight, now=None, bmr=None,
-                         removals=()):
+                         removals=(), phone=(), calib_prev=(0.0, 0.0)):
     """Journée d'activité de 04:00 à 03:59 (cf. oc.activity_grid pour les états
     de chaque minute). nights : [(début, fin, sommeil_h)] ; rests : [(début, fin)]."""
     now = time.time() if now is None else now
@@ -992,6 +1008,13 @@ def compute_activity_day(con, axis, day, nights, rests, charging_ds, weight, now
     charges = [(axis(a), axis(b)) for a, b in charging_ds]
     grid = oc.activity_grid(con, axis, t0, end, [(a, b) for a, b, _ in nights], rests, charges,
                             removals, charging_ds) if end > t0 else {}
+    # шагомер телефона важнее оценки кольца (дизайн шагов 08.12, вариант Б); вне
+    # телефона кольцо × k, k — по парам телефон/кольцо этого дня и 6 прошлых (calib_prev)
+    phone_day = [p for p in phone if p[1] > t0 and p[0] < end]
+    cal_ph, cal_ring = oc.calib_pairs(grid, phone_day)
+    k = oc.steps_k(calib_prev[0] + cal_ph, calib_prev[1] + cal_ring)
+    steps_phone = oc.merge_phone_steps(grid, phone_day)
+    oc.apply_steps_k(grid, k)
     awake = [g for g in grid.values() if g["state"] == "éveil"]
     measured = [g["met"] for g in awake if g["met"] is not None]
     rest_awake = sum(1 for v in measured if v < oc.MET_REST)
@@ -1034,6 +1057,8 @@ def compute_activity_day(con, axis, day, nights, rests, charging_ds, weight, now
             "active_kcal": round(kcal), "easy_day": int(high <= 15 and med + high <= 85),
             "partial": int(partial),
             "steps": int(round(sum(g["steps"] for g in grid.values()))),
+            "steps_phone": int(round(steps_phone)),
+            "steps_k": round(k, 3), "calib_phone": int(round(cal_ph)), "calib_ring": int(round(cal_ring)),
             "bmr_kcal": round(bmr_day) if bmr_day else None,
             "total_kcal": round(bmr_day) + round(kcal) if bmr_day else None,
             "hr_day_n": len(vals),
@@ -1080,6 +1105,34 @@ def activity_contributors(day, activity):
     return (round(statistics.fmean(sc)) if len(sc) >= 5 else None), c
 
 
+def phone_steps(der):
+    """Интервалы шагомера телефона из derived (таблица ru/schema.py; её может не быть)."""
+    try:
+        return der.execute("SELECT start_unix, end_unix, steps FROM phone_steps ORDER BY start_unix").fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+
+def read_phone_k(der):
+    """Множитель телефона из steps_calib (ru.steps_calib); нет таблицы или строки — 1."""
+    try:
+        row = der.execute("SELECT phone_k FROM steps_calib WHERE id=1").fetchone()
+    except sqlite3.OperationalError:
+        return 1.0
+    return float(row[0]) if row and row[0] else 1.0
+
+
+def calib_window(hist, day):
+    """Σ пар (телефон, кольцо) за CALIB_DAYS − 1 дней до day (сам день не входит);
+    hist — {day: (calib_phone, calib_ring)}, NULL — 0."""
+    d = datetime.strptime(day, "%Y-%m-%d").date()
+    ph = ring = 0.0
+    for i in range(1, oc.CALIB_DAYS):
+        p, g = hist.get((d - timedelta(days=i)).strftime("%Y-%m-%d"), (None, None))
+        ph, ring = ph + (p or 0), ring + (g or 0)
+    return ph, ring
+
+
 def update_activity(con, der, axis, nights, charging, recompute_all, now, rests=(), force_days=()):
     """nights : lignes de sleep_scores (fenêtres et sommeil mesuré). force_days :
     jours à recalculer (nuits dont l'axe horaire ou les données ont changé)."""
@@ -1094,12 +1147,18 @@ def update_activity(con, der, axis, nights, charging, recompute_all, now, rests=
     night_w = [(n["start_unix"], n["stop_unix"], n.get("total")) for n in nights if n.get("start_unix")]
     rest_w = [(p["start_unix"], p["end_unix"]) for p in rests]
     removals = oc.wear_removals(con, axis)
+    phone = oc.scale_phone(phone_steps(der), read_phone_k(der))
     cols = ("day", *ACTIVITY_COLS, "ts")
+    calib = {x[0]: (x[1], x[2]) for x in der.execute("SELECT day, calib_phone, calib_ring FROM activity_daily")}
     while d <= today:
         day = d.strftime("%Y-%m-%d")
         if recompute_all or day not in known or known[day] or (today - d).days <= 1 or day in force_days:
-            a = compute_activity_day(con, axis, day, night_w, rest_w, charging, weight, now, bmr, removals)
+            a = compute_activity_day(con, axis, day, night_w, rest_w, charging, weight, now, bmr, removals,
+                                     phone, calib_window(calib, day))
+            calib[day] = (a["calib_phone"], a["calib_ring"])
             a["ts"] = now
+            # identifiers are code constants; values are bound parameters
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
             der.execute("INSERT OR REPLACE INTO activity_daily (%s) VALUES (%s)"
                         % (", ".join(cols), ", ".join("?" * len(cols))), [a.get(c) for c in cols])
         d += timedelta(days=1)
@@ -1373,7 +1432,9 @@ def running_models():
     """Modèles chargés par llama-swap (None si l'état est illisible)."""
     import urllib.request
     try:
-        with urllib.request.urlopen(_swap_base() + "/running", timeout=10) as r:
+        # URL comes from operator configuration (LLM_URL)
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+        with urllib.request.urlopen(_swap_base() + "/running", timeout=10) as r:  # nosec B310 # LLM_URL is operator config
             return [m.get("model") for m in json.load(r).get("running", []) if m.get("state") == "ready"]
     except Exception:  # noqa: BLE001
         return None
@@ -1400,7 +1461,9 @@ def _llm(model, messages, temperature):
                   else {"chat_template_kwargs": {"enable_thinking": False}})}
     req = urllib.request.Request(LLM_URL, data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=900 if big else 240) as resp:
+    # URL comes from operator configuration (LLM_URL)
+    # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+    with urllib.request.urlopen(req, timeout=900 if big else 240) as resp:  # nosec B310 # LLM_URL is operator config
         return (json.load(resp)["choices"][0]["message"].get("content") or "").strip()
 
 
@@ -1459,7 +1522,9 @@ def briefing_hash(ctx):
     key = {"n": night, "cmp": c.get("comparaison_a_vos_references"),
            "s": rec.get("score_recuperation"), "t": (rec.get("signes_de_tension") or {}).get("niveau"),
            "j": c.get("journal_des_jours_precedant_la_nuit")}
-    return hashlib.sha1(json.dumps(key, sort_keys=True).encode()).hexdigest()[:16]
+    # SHA-1 is a cache key here (usedforsecurity=False), not a security primitive
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+    return hashlib.sha1(json.dumps(key, sort_keys=True).encode(), usedforsecurity=False).hexdigest()[:16]
 
 
 def briefing_fingerprint(der, night):
@@ -1513,7 +1578,9 @@ def run(db, derived, briefing=False, recompute_all=False, now=None, log=print):
     # nuits disparues (ex. ancienne date erronée) : purge
     for night in set(stored) - valid:
         for tab in ("sleep_scores", "night_staging", "night_series", "readiness"):
-            der.execute(f"DELETE FROM {tab} WHERE {'day' if tab == 'readiness' else 'night'}=?", (night,))
+            # identifiers are code constants; values are bound parameters
+            # nosemgrep: python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+            der.execute(f"DELETE FROM {tab} WHERE {'day' if tab == 'readiness' else 'night'}=?", (night,))  # nosec B608 # identifiers are code constants, values are bound
         log(f"nightly: nuit {night} retirée (plus de fenêtre de sommeil correspondante)")
 
     old_span = {x[0]: (x[1], x[2]) for x in der.execute("SELECT night, start_unix, stop_unix FROM sleep_scores")}

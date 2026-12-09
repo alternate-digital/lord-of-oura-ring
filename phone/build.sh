@@ -58,8 +58,19 @@ if command -v docker >/dev/null 2>&1 && [ -z "${ANDROID_HOME:-}" ]; then
     -e ANDROID_HOME=/opt/android-sdk-linux \
     ghcr.io/cirruslabs/flutter:stable \
     ./gradlew --no-daemon assembleDebug
+  export OURA_DEBUG_KS="${OURA_DEBUG_KS:-$ANDROID_HOME_DIR/debug.keystore}"
 else
   (cd "$ROOT/phone/scanner" && ./gradlew --no-daemon assembleDebug)
+fi
+
+# Signature acceptée par vivo : TOUJOURS passer par phone/resign.sh (retire
+# toute la signature Gradle, zipalign -P 16, apksigner v1+v2+v3, verify).
+# Re-signer par-dessus ne suffit pas (0.10-diary refusé).
+APK="$ROOT/phone/scanner/app/build/outputs/apk/debug/app-debug.apk"
+if ls -d "${ANDROID_HOME:-$HOME/Android/sdk}"/build-tools/*/ >/dev/null 2>&1; then
+  "$ROOT/phone/resign.sh" "$APK" "$APK.resigned" && mv "$APK.resigned" "$APK"
+else
+  echo "ATTENTION : build-tools introuvables, APK non re-signé (phone/resign.sh)" >&2
 fi
 
 echo

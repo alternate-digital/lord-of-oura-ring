@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data:; font-src 'none'">
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#f7f8fa;color:#1f2329;font-family:'DejaVu Sans',sans-serif;width:900px;overflow:hidden}
+.blk{width:900px;overflow:hidden}
+#head{height:80px;padding:22px 32px 0;font-size:28px;font-weight:bold}
+.banner{height:70px;margin:0;padding:0 32px;display:flex;align-items:center;background:#d93838;color:#fff;font-size:20px;font-weight:bold}
+.stats{height:150px;padding:14px 32px 0}
+.stats h2,.text h2{margin:0;height:34px;font-size:20px;color:#5b6573;font-weight:normal}
+.row{display:flex;gap:16px}
+.cell{flex:1;background:#fff;border-radius:12px;padding:12px 16px;height:92px;overflow:hidden}
+.lbl{font-size:15px;color:#5b6573}
+.val{font-size:28px;font-weight:bold;margin-top:4px;white-space:nowrap}
+.sub{font-size:14px;color:#5b6573;margin-top:2px;white-space:nowrap}
+.text{padding:12px 32px 0}
+.text p{margin:0;height:30px;font-size:19px;line-height:30px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.antv{background:#fff}
+.zones{background:#fff}
+.zones svg{display:block;font-family:'DejaVu Sans',sans-serif}
+#err{display:none}
+</style></head>
+<body>
+<div id="card"></div>
+<pre id="err"></pre>
+<script src="vendor/infographic.min.js"></script>
+<script src="data.js"></script>
+<script src="card.js"></script>
+</body></html>

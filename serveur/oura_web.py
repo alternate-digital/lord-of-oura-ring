@@ -94,6 +94,24 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="oura-web", lifespan=lifespan)
+import ru.ingest_phone  # noqa: E402  (ru: /ingest/phone, docs/CHANGES-ru.md)
+app.include_router(ru.ingest_phone.router)
+import ru.upload  # noqa: E402  (ru: /upload — архив через панель, docs/CHANGES-ru.md)
+app.include_router(ru.upload.router)
+import ru.history  # noqa: E402  (ru: /history — история сна по месяцам, docs/CHANGES-ru.md)
+app.include_router(ru.history.router)
+import ru.app_today  # noqa: E402  (ru: /ingest/today, /ingest/refresh — экран «Сегодня» в APK, docs/CHANGES-ru.md)
+app.include_router(ru.app_today.router)
+import ru.voice  # noqa: E402  (ru: /ingest/voice/{id} — голосовые комментарии ассистента, docs/CHANGES-ru.md)
+app.include_router(ru.voice.router)
+import ru.recovery  # noqa: E402  (ru: /ingest/recovery/{id} — треки вкладки «Восстановление»)
+app.include_router(ru.recovery.router)
+import ru.talk_relay  # noqa: E402  (ru: WS /ingest/talk — «восьмёрка», живой разговор с ассистентом)
+app.include_router(ru.talk_relay.router)
+import ru.talk_log  # noqa: E402  (ru: /talk — журнал разговора «восьмёрки» за 30 дней, под паролем панели)
+app.include_router(ru.talk_log.router)
+import ru.diary  # noqa: E402  (ru: POST /ingest/diary — вечерний дневник из приложения кольца)
+app.include_router(ru.diary.router)
 
 
 # ---------------------------------------------------------------- accès aux bases
@@ -220,7 +238,7 @@ def activity_row(r):
 def latest_event(c, tags, need_json=True):
     ph = ",".join("?" * len(tags))
     extra = " AND decoded_json IS NOT NULL" if need_json else ""
-    r = one(c, f"SELECT id, tag, name, ring_timestamp rt, captured_unix cap, decoded_json dj"
+    r = one(c, f"SELECT id, tag, name, ring_timestamp rt, captured_unix cap, decoded_json dj"  # nosec B608 # identifiers are code constants, values are bound
                f" FROM events WHERE tag IN ({ph}){extra} ORDER BY ring_timestamp DESC, id DESC LIMIT 1",
             tuple(tags))
     if r:
@@ -771,7 +789,7 @@ def health():
     d = derived()
     if d:
         tabs = {r["name"] for r in q(d, "SELECT name FROM sqlite_master WHERE type='table'")}
-        out["derived_counts"] = {t: one(d, f"SELECT COUNT(*) n FROM {t}")["n"] for t in sorted(tabs)
+        out["derived_counts"] = {t: one(d, f"SELECT COUNT(*) n FROM {t}")["n"] for t in sorted(tabs)  # nosec B608 # table names come from sqlite_master
                                  if t != "sqlite_sequence"}
         out["profile"] = safe_one(d, "SELECT age_years, height_cm, weight_kg, sex, updated_unix FROM user_profile")
         d.close()
@@ -1463,6 +1481,16 @@ async def ingest_events(request: Request):
     c.execute("""CREATE TABLE IF NOT EXISTS push_telemetry (
         source TEXT PRIMARY KEY, last_push_unix INTEGER, cursor INTEGER,
         events_pushed INTEGER, last_status TEXT)""")
+    # ru: sans collecteur PC personne ne crée `events` — même schéma que oura-store/src/storage.rs
+    c.executescript("""CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        serial TEXT NOT NULL, tag INTEGER NOT NULL, name TEXT NOT NULL,
+        ring_timestamp INTEGER NOT NULL, body BLOB NOT NULL,
+        decoded_json TEXT, captured_unix INTEGER NOT NULL,
+        UNIQUE(serial, tag, ring_timestamp, body));
+    CREATE INDEX IF NOT EXISTS idx_events_serial_tag ON events(serial, tag);
+    CREATE INDEX IF NOT EXISTS idx_events_capture ON events(captured_unix, id);
+    CREATE INDEX IF NOT EXISTS idx_events_tag_time ON events(tag, ring_timestamp);""")
     try:
         inserted = 0
         for e in events_in:
@@ -1501,7 +1529,9 @@ async def ingest_events(request: Request):
 # ---------------------------------------------------------------- interface
 
 def _asset_version():
-    h = hashlib.sha1()
+    # SHA-1 is a cache key here (usedforsecurity=False), not a security primitive
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+    h = hashlib.sha1(usedforsecurity=False)
     for f in ("app.js", "app.css"):
         try:
             h.update((STATIC_DIR / f).read_bytes())

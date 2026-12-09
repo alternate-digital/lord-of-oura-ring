@@ -1,0 +1,26 @@
+# Example Caddy site for the oura-web server (docker compose -f deploy/compose.yml).
+# /ingest/* is used by the phone app and is protected by the X-Oura-Token header;
+# everything else (dashboard, history, API) should sit behind your own login.
+# Generate a password hash with:  caddy hash-password
+oura.example.com {
+	header {
+		Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+		Referrer-Policy no-referrer
+		X-Robots-Tag "noindex, nofollow"
+	}
+	@ingest path /ingest/*
+	handle @ingest {
+		request_body {
+			max_size 64MB
+		}
+		reverse_proxy 127.0.0.1:8091
+	}
+	handle {
+		basic_auth {
+			admin <bcrypt-hash-from-caddy-hash-password>
+		}
+		reverse_proxy 127.0.0.1:8091 {
+			header_up -Authorization
+		}
+	}
+}

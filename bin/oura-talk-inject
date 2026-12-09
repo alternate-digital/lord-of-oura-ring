@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Вставка фразы «восьмёрки» в сессию claude-tg: oura-talk-inject "<текст>".
+# Ждёт свободное окно Claude (до OURA_TALK_WAIT, 600 с) под общим замком вставки
+# (тот же берёт examples/notify/claude-tmux.sh), вводит «[голос] <текст>» + Enter.
+# Коды: 0 — вставлено, 1 — окно не освободилось, 2 — пустой текст или нет сеанса.
+# oura-talk-inject --wait — только дождаться свободного окна (без замка и ввода):
+# демон talkd копит фразы, пока ждёт, и вставляет их одним сообщением.
+# Для тестов: OURA_TALK_SESSION, OURA_TALK_WAIT, OURA_INJECT_LOCK.
+set -u
+S=${OURA_TALK_SESSION:-claude-tg}
+WAIT=${OURA_TALK_WAIT:-600}
+LOCK=${OURA_INJECT_LOCK:-$HOME/.local/state/oura/inject.lock}
+NBSP=$'\xc2\xa0'  # неразрывный пробел после ❯ (не заменять обычным)
+ESC=$'\e'
+
+MODE=type
+[ "${1-}" = --wait ] && MODE=wait
+
+# Одна строка: переводы строк и табы → пробел, прочие управляющие символы убраны.
+text=$(python3 -c '
+import sys
+s = sys.argv[1].replace("\n", " ").replace("\r", " ").replace("\t", " ")
+print(" ".join("".join(c for c in s if c.isprintable()).split()))
+' "${1-}")
+[ $MODE = wait ] || [ -n "$text" ] || exit 2
+tmux has-session -t "$S" 2>/dev/null || exit 2
+
+# Копия idle_now/wait_idle из examples/notify/claude-tmux.sh.
+idle_now() {
+  local raw p last n field
+  raw=$(tmux capture-pane -p -e -t "$S" 2>/dev/null) || return 1
+  p=$(sed "s/$ESC\[[0-9;:]*[A-Za-z]//g" <<<"$raw")
+  grep -qi 'esc to interrupt' <<<"$p" && return 1
+  last=$(grep -n '^❯' <<<"$p" | tail -1)
+  [ -n "$last" ] || return 1
+  n=${last%%:*}
+  field=$(sed -n "${n}p" <<<"$raw" \
+    | sed -e "s/$ESC\[\(2\|90\|7\|38;5;2[45][0-9]\)m[^$ESC]*//g" \
+          -e "s/$ESC\[[0-9;:]*[A-Za-z]//g; s/^❯//; s/[ $NBSP]//g")
+  [ -z "$field" ] || return 1
+  [ "$n" -gt 1 ] || return 1
+  [ "$(sed -n "$((n-1))p;$((n+1))p" <<<"$p" | grep -c '^─')" = 2 ]
+}
+END=$(( $(date +%s) + WAIT ))
+wait_idle() {  # два подряд «свободно» с интервалом 1 с, до END
+  local hits=0
+  while [ "$(date +%s)" -lt "$END" ]; do
+    if idle_now; then hits=$((hits+1)); [ $hits -ge 2 ] && return 0; else hits=0; fi
+    sleep 1
+  done
+  return 1
+}
+
+if [ $MODE = wait ]; then wait_idle; exit; fi
+
+mkdir -p "$(dirname "$LOCK")"
+exec 9>"$LOCK"
+flock -w "$WAIT" 9 || exit 1
+wait_idle || exit 1
+tmux send-keys -t "$S" -l "[голос] $text"
+sleep 0.5
+tmux send-keys -t "$S" Enter
+exit 0

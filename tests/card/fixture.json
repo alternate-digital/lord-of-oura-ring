@@ -1,0 +1,19 @@
+{"kind": "day", "title": "Кольцо · 08.12, вт", "height": 1440, "blocks": [
+ {"type": "banner", "text": "Похоже на начало болезни: температура +0,6 °C две ночи, пульс +5"},
+ {"type": "stats", "title": "Сон", "items": [{"label": "Спал", "value": "7 ч 30 мин", "sub": "норма 7 ч 18 мин"},
+   {"label": "Отбой", "value": "23:40", "sub": ""}, {"label": "Подъём", "value": "07:10", "sub": ""}]},
+ {"type": "antv", "height": 230, "format": "int", "options": {"design": {"title": "default", "structure": {"type": "list-row"},
+   "items": [{"type": "circular-progress", "showIcon": false, "usePaletteColor": true, "size": 170}]},
+   "data": {"title": "Оценки", "items": [{"label": "Оценка сна — хорошо", "value": 82}, {"label": "Готовность — обратить внимание, предв.", "value": 64}]}}},
+ {"type": "stats", "title": "Пульс и HRV", "items": [{"label": "Пульс покоя", "value": "55 уд/мин", "sub": "↓ 3 к норме 58"},
+   {"label": "HRV", "value": "42 мс", "sub": "↑ 4 к норме 38"}]},
+ {"type": "stats", "title": "Шаги за 07.12", "items": [{"label": "Шаги", "value": "8 450", "sub": ""},
+   {"label": "Активность", "value": "95 мин", "sub": "лёгкая + средняя + высокая"}]},
+ {"type": "antv", "height": 200, "format": "int", "options": {"design": {"title": "default", "structure": {"type": "chart-bar"},
+   "items": [{"type": "simple", "showIcon": false, "usePaletteColor": true}]},
+   "data": {"title": "Минуты активности", "items": [{"label": "лёгкая", "value": 60}, {"label": "средняя", "value": 30}, {"label": "высокая", "value": 5}]}}},
+ {"type": "antv", "height": 300, "format": "num1", "options": {"design": {"title": "default", "structure": {"type": "chart-column"},
+   "items": [{"type": "simple", "showIcon": false, "usePaletteColor": true}]},
+   "data": {"title": "Сон, ч · норма 7,3 ч", "items": [{"label": "сб 05.12", "value": 6.7}, {"label": "вс 06.12", "value": 7.0}, {"label": "пн 07.12", "value": 8.1}]}}},
+ {"type": "text", "title": "Стресс", "lines": ["14:10–14:40, пульс 92 при норме 64", "<b>не HTML</b>"]}
+]}

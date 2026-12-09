@@ -9,7 +9,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
 async function api(path, opt) {
-  const r = await fetch("/api/" + path, Object.assign({ credentials: "same-origin" }, opt));
+  const r = await fetch("api/" + path, Object.assign({ credentials: "same-origin" }, opt));
   if (r.status === 401 || r.redirected) throw new Error("session expirée — rechargez la page");
   let j = null;
   try { j = await r.json(); } catch (e) {
@@ -357,6 +357,8 @@ function timeChart(o) {
   box.innerHTML = g;
   const mkLeg = (o.markers || []).filter((mk) => mk.label);
   if ((o.legend !== false && series.length > 1) || o.legend === true || mkLeg.length || (o.vmarks || []).length) {
+    // every string goes through esc(); colors are code constants
+    // nosemgrep: typescript.react.security.audit.react-unsanitized-method.react-unsanitized-method
     box.insertAdjacentHTML("beforeend", `<div class="legend">${series.filter((s) => s.name).map((s) =>
       `<span style="--c:${s.color}"><i></i>${esc(s.name)}</span>`).join("")}${mkLeg.map((mk) =>
       `<span>◯ ${esc(mk.label)}</span>`).join("")}${(o.vmarks || []).length ? `<span style="--c:var(--tag)"><i style="height:.6rem;width:2px"></i>journal</span>` : ""}${o.band && o.band[2] ? `<span style="--c:var(--accent)"><i style="opacity:.35;height:.6rem"></i>${esc(o.band[2])}</span>` : ""}</div>`);
@@ -1045,7 +1047,7 @@ async function pageCellier(m) {
   // fetch brut : ici 401 = « mot de passe cellier requis », pas session expirée
   let j = null, status = 0;
   try {
-    const r = await fetch("/api/cellier", { credentials: "same-origin" });
+    const r = await fetch("api/cellier", { credentials: "same-origin" });
     status = r.status;
     j = await r.json().catch(() => null);
   } catch (e) {}
@@ -1063,7 +1065,7 @@ async function pageCellier(m) {
       e.preventDefault();
       const form = e.currentTarget;   // le formulaire soumis, jamais le conteneur en fermeture
       try {
-        const r = await fetch("/api/cellier/auth", { method: "POST",
+        const r = await fetch("api/cellier/auth", { method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ password: form.querySelector("#cl-pass").value }) });
         if (r.ok) { render(); } else { form.querySelector("#cl-err").textContent = "mot de passe incorrect"; }
@@ -1093,7 +1095,7 @@ async function pageCellier(m) {
     ${rows ? `<div>${rows}</div>` : "<p class='small'>Aucun épisode sur les 35 derniers jours.</p>"}</div>`;
   m.querySelector("#cl-out").onclick = async (e) => {
     e.preventDefault();
-    await fetch("/api/cellier/logout", { method: "POST" });
+    await fetch("api/cellier/logout", { method: "POST" });
     render();
   };
 }

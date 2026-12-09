@@ -1,0 +1,21 @@
+#!/bin/bash
+# Публикация голосового комментария ассистента в приложение кольца.
+#   bin/oura-voice night|steps|week ГГГГ-ММ-ДД <файл.mp3>   — печатает id комментария.
+# Длительность — ffprobe; MP3 идёт в stdin `docker exec -i oura-web python -m ru.voice add`.
+# Коды: 2 — неверные аргументы, нет файла или не аудио; иначе — код публикации.
+# Для тестов: OURA_VOICE_CMD — команда вместо docker exec (аргументы: вид, день, длительность; MP3 в stdin).
+set -u
+PATH=$HOME/.local/bin:$PATH
+usage() { echo "использование: oura-voice night|steps|week ГГГГ-ММ-ДД <файл.mp3>" >&2; exit 2; }
+[ $# -eq 3 ] || usage
+kind=$1 day=$2 file=$3
+case $kind in night|steps|week) ;; *) usage ;; esac
+[[ $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || { echo "ошибка: дата $day" >&2; exit 2; }
+[ -f "$file" ] || { echo "ошибка: нет файла $file" >&2; exit 2; }
+dur=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 "$file" 2>/dev/null)
+[[ $dur =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "ошибка: не аудио $file" >&2; exit 2; }
+if [ -n "${OURA_VOICE_CMD:-}" ]; then
+  bash -c "$OURA_VOICE_CMD" oura-voice "$kind" "$day" "$dur" <"$file"
+else
+  docker exec -i oura-web python -m ru.voice add "$kind" "$day" "$dur" <"$file"
+fi

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Deliver one pending assistant event (cron, e.g. */5): take the first item of
+# `bin/oura ru.notify pending`, pipe its text to $OURA_NOTIFY_CMD (stdin, one line,
+# no control characters; OURA_EVENT_KIND / OURA_EVENT_KEY in the environment).
+# Exit 0 from the command -> `ru.notify sent <kind> <key>`; any other code -> the
+# event stays pending and the next run retries it. No OURA_NOTIFY_CMD -> do nothing.
+# Examples of commands: examples/notify/claude-tmux.sh, examples/notify/telegram.sh.
+# Log: ~/.local/state/oura-notify.log (last 500 lines).
+# For tests: OURA_NOTIFY_PENDING_CMD, OURA_NOTIFY_SENT_CMD, OURA_NOTIFY_LOG, OURA_NOTIFY_LOCK.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+NOTIFY_CMD=${OURA_NOTIFY_CMD:-}
+[ -n "$NOTIFY_CMD" ] || exit 0
+PENDING_CMD=${OURA_NOTIFY_PENDING_CMD:-$HERE/oura ru.notify pending}
+SENT_CMD=${OURA_NOTIFY_SENT_CMD:-$HERE/oura ru.notify sent}
+LOG=${OURA_NOTIFY_LOG:-$HOME/.local/state/oura-notify.log}
+LOCK=${OURA_NOTIFY_LOCK:-$HOME/.local/state/oura-notify.lock}
+mkdir -p "$(dirname "$LOG")" "$(dirname "$LOCK")"
+log() { echo "$(date -u '+%F %T') $*" >>"$LOG"; }
+
+exec 9>"$LOCK"
+flock -n 9 || exit 0
+
+json=$($PENDING_CMD 2>>"$LOG") || { log "pending: error (code $?)"; exit 0; }
+# First item -> kind<TAB>key<TAB>text; one line, printable characters only.
+item=$(python3 -I -c '
+import json, sys
+try:
+    items = json.loads(sys.stdin.read() or "[]")
+except ValueError:
+    sys.exit(1)
+if items:
+    i = items[0]
+    clean = lambda s: "".join(c for c in str(s) if c.isprintable()).replace("\t", " ")
+    print(clean(i["kind"]), clean(i["key"]), clean(i["text"]), sep="\t")
+' <<<"$json") || { log "pending: not JSON"; exit 0; }
+[ -n "$item" ] || exit 0
+IFS=$'\t' read -r kind key text <<<"$item"
+
+if printf '%s' "$text" | OURA_EVENT_KIND=$kind OURA_EVENT_KEY=$key \
+     bash -c "$NOTIFY_CMD" >>"$LOG" 2>&1; then
+  $SENT_CMD "$kind" "$key" >>"$LOG" 2>&1 || log "sent: error for $kind $key"
+  log "delivered: $kind $key"
+else
+  log "not delivered (code $?): $kind $key, retry next run"
+fi
+
+if [ "$(wc -l <"$LOG")" -gt 500 ]; then
+  tail -n 500 "$LOG" >"$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+fi
+exit 0

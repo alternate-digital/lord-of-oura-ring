@@ -12,6 +12,7 @@ phone/scanner/build/
 phone/scanner/app/build/
 phone/scanner/local.properties
 phone/scanner/app/src/main/jniLibs/
+phone/scanner/app/src/main/assets/NOTICE.md
 
 # secrets — jamais dans le dépôt (voir secrets.properties.example)
 ring.key.backup
@@ -19,18 +20,22 @@ phone/scanner/secrets.properties
 *.htpasswd
 ingest.env
 secrets.env
+.env
 
 # fixtures de test
 test/*.db
 
 # mémoire de l'assistant (contexte local, propre à la machine)
-AGENTS.md
 AGENTS.override.md
-CLAUDE.md
 .pi/
 
-# documentation interne (contexte personnel, non publiée)
-docs/
 
 # captures des tests navigateur
 .playwright-mcp/
+
+# данные сервера (Docker-том)
+data/
+.venv/
+
+# local security reports (scripts/security.sh)
+reports/

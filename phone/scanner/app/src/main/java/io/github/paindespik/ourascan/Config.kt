@@ -3,27 +3,28 @@ package io.github.paindespik.ourascan
 /**
  * Constantes de déploiement.
  *
- * Les secrets ne sont PAS dans le code : ils viennent de
- * `phone/scanner/secrets.properties` (gitignoré) ou de l'environnement, et
- * sont injectés dans `BuildConfig` par Gradle. Voir `secrets.properties.example`.
+ * Адрес и токен сервера задаются в настройках приложения (ServerPrefs);
+ * значения сборки из `phone/scanner/secrets.properties` — только начальное заполнение.
  */
 object Config {
-    /** Vhost du portail (Basic Auth nginx + TLS Let's Encrypt). */
-    val SERVER: String = BuildConfig.OURA_SERVER
     const val INGEST_PATH = "/ingest/events"
+    /** Экран и заряд кольца (ru): POST /ingest/phone, только X-Oura-Token. */
+    const val PHONE_PATH = "/ingest/phone"
+    /** Экран «Сегодня» (ru): GET — готовый JSON, POST refresh — сначала пересчёт ночи на сервере. */
+    const val TODAY_PATH = "/ingest/today"
+    const val REFRESH_PATH = "/ingest/refresh"
+    /** Голос ассистента (ru): GET /ingest/voice/{id} — MP3 по токену. */
+    const val VOICE_PATH = "/ingest/voice/"
+    /** Вкладка «Восстановление» (ru): GET /ingest/recovery/{id} — MP3 трека по токену. */
+    const val RECOVERY_PATH = "/ingest/recovery/"
+    /** POST: вечерний дневник {day, factors, note} (0.10-diary). */
+    const val DIARY_PATH = "/ingest/diary"
 
-    /** Basic Auth du portail. */
-    val WEB_USER: String = BuildConfig.WEB_USER
-    val WEB_PASS: String = BuildConfig.WEB_PASS
-
-    /** En-tête X-Oura-Token : identifie la source côté serveur. */
-    val PHONE_TOKEN: String = BuildConfig.PHONE_TOKEN
-
+    /** Серийник кольца для дедупликации на сервере; необязателен (по умолчанию пусто). */
     val RING_SERIAL: String = BuildConfig.RING_SERIAL
 
-    /** `true` si le build a bien reçu les secrets (sinon : push impossible). */
-    val configured: Boolean
-        get() = WEB_PASS.isNotBlank() && PHONE_TOKEN.isNotBlank()
+    /** `true`, если в настройках заданы адрес и токен сервера (иначе — только локальная база). */
+    fun configured(ctx: android.content.Context): Boolean = ServerPrefs.load(ctx) != null
 
     /** Période WorkManager (min) — minimum Android = 15. */
     const val WORK_PERIOD_MIN = 15L

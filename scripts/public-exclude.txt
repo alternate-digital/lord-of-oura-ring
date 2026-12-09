@@ -1,0 +1,7 @@
+CLAUDE.md
+docs/superpowers/
+docs/*-ru.md
+data/
+deploy/ru/
+secrets.properties
+.env

@@ -128,9 +128,11 @@ def main():
     der = sqlite3.connect(f"{PREFIX}/derived.db")
     der.executescript(DERIVED_SCHEMA)
     for t in ("sleep_scores", "night_staging", "llm_briefings", "baselines"):
-        der.execute(f"DELETE FROM {t}")
+        # identifiers are code constants; values are bound parameters
+        # nosemgrep: python.lang.security.audit.formatted-sql-query.formatted-sql-query, python.sqlalchemy.security.sqlalchemy-execute-raw-query.sqlalchemy-execute-raw-query
+        der.execute(f"DELETE FROM {t}")  # nosec B608 # identifiers are code constants, values are bound
     rows = night_rows()
-    der.executemany("INSERT INTO sleep_scores VALUES (" + ",".join("?" * 18) + ")", rows)
+    der.executemany("INSERT INTO sleep_scores VALUES (" + ",".join("?" * 18) + ")", rows)  # nosec B608 # identifiers are code constants, values are bound
     for night, *_ in rows:
         der.executemany("INSERT OR IGNORE INTO night_staging VALUES (?,?,?)", staging(night))
     der.execute("INSERT INTO llm_briefings VALUES (?,?,?,?)",

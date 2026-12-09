@@ -504,19 +504,16 @@ class LotBDayTest(Base):
         cls.readiness = [dict(r) for r in d.execute("SELECT * FROM readiness ORDER BY day")]
         cls.derived = d
 
-    def test_steps_are_event_header_counts(self):
+    def test_steps_are_estimated_from_met(self):
         ax = oc.TimeAxis(self.con)
         day = "2026-09-03"
         t0, t1 = oc.activity_day_bounds(day)                     # 04:00 → 04:00
         self.assertEqual(t1 - t0, 86400)
         self.assertEqual(t0 - datetime_ts(day), 4 * 3600)
-        n = 0
-        for rt, cap, dj in self.con.execute("SELECT ring_timestamp, captured_unix, decoded_json FROM events WHERE tag=80"):
-            end = ax(rt, cap)
-            k = len(json.loads(dj)["met"])
-            if t0 <= end - k * 60 and end <= t1:
-                n += json.loads(dj)["state"]
+        raw = {m: oc.steps_per_minute(d["met"]) for m, d in oc.activity_minutes(self.con, ax, t0, t1).items()}
+        n = sum(oc.walking_only(raw).values())                  # одиночные минуты — не ходьба (дизайн шагов)
         self.assertGreater(n, 0)
+        self.assertLess(n, sum(raw.values()))
         self.assertAlmostEqual(self.act[day]["steps"], n, delta=1)
 
     def test_total_energy(self):

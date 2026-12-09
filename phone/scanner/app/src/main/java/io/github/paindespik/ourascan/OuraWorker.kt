@@ -15,6 +15,7 @@ import android.os.Build
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
@@ -62,11 +63,11 @@ class OuraWorker(ctx: Context, private val params: WorkerParameters) : Coroutine
     override suspend fun getForegroundInfo(): ForegroundInfo {
         val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         nm.createNotificationChannel(
-            NotificationChannel(CH_ID, "Sync Oura", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CH_ID, L10n.t("w.channel"), NotificationManager.IMPORTANCE_LOW)
         )
         val n = NotificationCompat.Builder(applicationContext, CH_ID)
             .setSmallIcon(android.R.drawable.ic_menu_upload)
-            .setContentTitle("Oura : sync de l'anneau…")
+            .setContentTitle(L10n.t("w.syncing"))
             .setOngoing(true)
             .build()
         return if (Build.VERSION.SDK_INT >= 29) {
@@ -75,6 +76,9 @@ class OuraWorker(ctx: Context, private val params: WorkerParameters) : Coroutine
             ForegroundInfo(NOTIF_ID, n)
         }
     }
+
+    /** Статус цикла для стекла: bt_off, no_key, no_ring, done, ring_error. */
+    private fun out(code: String) = workDataOf("status" to code)
 
     private suspend fun runCycle(appCtx: Context, ceremony: Boolean): Result {
         log("doWork — début${if (ceremony) " [CÉRÉMONIE]" else ""}")
@@ -86,21 +90,24 @@ class OuraWorker(ctx: Context, private val params: WorkerParameters) : Coroutine
             // Bluetooth revient. Le cycle périodique repasse dans 15 min, et
             // BtStateReceiver relance immédiatement à l'allumage du BT.
             log("Bluetooth éteint → rien à faire (prochain cycle dans 15 min)")
-            return Result.success()
+            return Result.success(out("bt_off"))
         }
 
-        if (!Config.configured) {
-            // build sans secrets.properties : inutile de solliciter l'anneau,
-            // le push serait de toute façon refusé par le serveur
-            log("build sans secrets (voir secrets.properties.example) → abandon")
-            return Result.failure()
+        val configured = Config.configured(appCtx)
+        if (!configured) {
+            // spike : sans serveur on synchronise quand même, base locale seule
+            log("server not configured → local database only, nothing sent")
         }
 
         // 1. clé + core
         val keyFile = File(appCtx.filesDir, Config.KEY_FILE)
         if (!keyFile.exists()) {
-            log("clé $CONFIG_KEY introuvable (à poser via adb) → retry".replace(CONFIG_KEY, Config.KEY_FILE))
-            return Result.retry()
+            if (!ceremony) {
+                log("no key — pair the ring first")
+                return Result.success(out("no_key"))
+            }
+            KeyStore.ensure(appCtx)
+            log("key created in the app")
         }
         val keyHex = keyFile.readText().trim()
         val dbPath = File(appCtx.filesDir, Config.DB_FILE).absolutePath
@@ -128,13 +135,13 @@ class OuraWorker(ctx: Context, private val params: WorkerParameters) : Coroutine
                 // anneau hors de portée / en charge : normal, silencieux
                 log("aucune annonce Oura en 25 s → prochain cycle")
                 maybeWarnStale(appCtx)
-                return Result.success()
+                return Result.success(out("no_ring"))
             }
             addr = found
             auto = false
             log("annonce Oura vue : $addr")
         }
-        if (ceremony) notify("Oura : bascule en cours…", "connexion + bond ($addr)", ongoing = true)
+        if (ceremony) notify(L10n.t("w.pairing"), L10n.t("w.pairing_text", addr), ongoing = true)
 
         // 3. GATT + (ceremony | sync) (core Rust)
         var state = "error"
@@ -160,10 +167,35 @@ class OuraWorker(ctx: Context, private val params: WorkerParameters) : Coroutine
 
         // 4. envoi de tout le retard (par lots, avec repère de progression)
         var pushDetail = ""
-        if (state == "done") {
+        val battery = if (state == "done") batteryFromStatus(runCatching { Core.status() }.getOrDefault("")) else null
+        if (state == "done" && configured) {
             val cursor = cursorFromStatus()
             pushDetail = Pusher.pushPending(appCtx, cursor)
             log("envoi : $pushDetail")
+        }
+        // 4b. экран телефона и заряд кольца (ru) — после событий; экран шлём и без связи с кольцом
+        if (configured) {
+            val phone = Pusher.pushPhone(appCtx, battery)
+            log(phone)
+            pushDetail = "$pushDetail; $phone".trim(' ', ';')
+        }
+        if (battery != null) maybeWarnBattery(appCtx, battery)
+        // 4c. экран «Сегодня» (ru): JSON сервера не чаще раза в 30 мин, кэш в prefs
+        if (configured) {
+            val lastToday = appCtx.getSharedPreferences("oura", Context.MODE_PRIVATE).getLong("today_at", 0L)
+            if (Today.dueForFetch(lastToday, System.currentTimeMillis())) {
+                val json = Pusher.fetchToday(appCtx)
+                log(if (json != null) "today: updated" else "today: server unreachable")
+                runCatching { VoiceAlert.check(appCtx, json) }
+            }
+            // 4d. вечерний дневник: досылка ответа без сети и уведомление с 21:30
+            val dPrefs = appCtx.getSharedPreferences("oura", Context.MODE_PRIVATE)
+            dPrefs.getString("diary_pending", null)?.let { body ->
+                val ok = Pusher.postDiary(appCtx, body)
+                log(if (ok) "diary: sent" else "diary: server unreachable")
+                if (ok && dPrefs.getString("diary_pending", null) == body) dPrefs.edit().remove("diary_pending").apply()
+            }
+            runCatching { DiaryAlert.check(appCtx) }
         }
 
         // 5. persistance + notification
@@ -180,10 +212,10 @@ class OuraWorker(ctx: Context, private val params: WorkerParameters) : Coroutine
         if (state == "done") {
             appCtx.getSharedPreferences("oura", Context.MODE_PRIVATE).edit()
                 .putLong("last_ok_unix", System.currentTimeMillis() / 1000).apply()
-            if (ceremony) notify("Oura : ✅ bascule terminée", "$detail $pushDetail".trim())
+            if (ceremony) notify(L10n.t("w.paired"), "$detail $pushDetail".trim())
             else runCatching { nm.cancel(NOTIF_ID) }
         } else if (ceremony) {
-            notify("Oura : ⚠️ bascule échouée", detail)
+            notify(L10n.t("w.pair_failed"), detail)
         } else {
             maybeWarnStale(appCtx)
         }
@@ -191,7 +223,7 @@ class OuraWorker(ctx: Context, private val params: WorkerParameters) : Coroutine
         // tentatives d'heure en heure après quelques échecs (anneau hors de
         // portée la nuit, par exemple) et la cadence ne revenait plus. Le
         // battement de 15 min et le cycle périodique suffisent à la régularité.
-        return Result.success()
+        return Result.success(out(if (state != "done") "ring_error" else if (configured) "done" else "no_server"))
     }
 
     private suspend fun scanForOura(adapter: BluetoothAdapter, timeoutMs: Long): String? {
@@ -256,14 +288,22 @@ class OuraWorker(ctx: Context, private val params: WorkerParameters) : Coroutine
         if (lastOk == 0L) return
         val h = (System.currentTimeMillis() / 1000 - lastOk) / 3600.0
         if (h >= 2) {
-            notify("Oura : ⚠️ aucune sync depuis ${"%.1f".format(h)} h",
-                "Bluetooth activé ? anneau à portée ?")
+            notify(L10n.t("w.stale", "%.0f".format(h)),
+                L10n.t("w.stale_text"))
         }
     }
 
-    private fun notify(title: String, text: String, ongoing: Boolean = false) {
+    /** Заряд ≤ 20 % — одно уведомление; снова только после заряда выше 50 %. */
+    private fun maybeWarnBattery(ctx: Context, pct: Int) {
+        val prefs = ctx.getSharedPreferences("oura", Context.MODE_PRIVATE)
+        val (warn, armed) = BatteryAlert.decide(pct, prefs.getBoolean("battery_armed", true))
+        prefs.edit().putBoolean("battery_armed", armed).apply()
+        if (warn) notify(L10n.t("w.battery", pct), L10n.t("w.battery_text"), id = NOTIF_BATTERY_ID)
+    }
+
+    private fun notify(title: String, text: String, ongoing: Boolean = false, id: Int = NOTIF_ID) {
         val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val ch = NotificationChannel(CH_ID, "Sync Oura", NotificationManager.IMPORTANCE_LOW)
+        val ch = NotificationChannel(CH_ID, L10n.t("w.channel"), NotificationManager.IMPORTANCE_LOW)
         nm.createNotificationChannel(ch)
         val n = NotificationCompat.Builder(applicationContext, CH_ID)
             .setSmallIcon(android.R.drawable.ic_menu_upload)
@@ -273,7 +313,7 @@ class OuraWorker(ctx: Context, private val params: WorkerParameters) : Coroutine
             .setOngoing(ongoing)
             .setAutoCancel(!ongoing)
             .build()
-        runCatching { nm.notify(NOTIF_ID, n) }
+        runCatching { nm.notify(id, n) }
     }
 
     private fun log(msg: String) = Log.i(TAG, msg)
@@ -282,6 +322,7 @@ class OuraWorker(ctx: Context, private val params: WorkerParameters) : Coroutine
         private const val TAG = "OuraWorker"
         private const val CH_ID = "oura-sync"
         private const val NOTIF_ID = 42
+        private const val NOTIF_BATTERY_ID = 43   // отдельно: успешный цикл гасит NOTIF_ID
         /** minutes : une première sync complète (drain du buffer) peut être longue. */
         private const val TOTAL_TIMEOUT_MIN = 15L
         /** Delta re-poussé à chaque cycle (le serveur dédup) — large marge

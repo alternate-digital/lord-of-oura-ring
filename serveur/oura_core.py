@@ -645,19 +645,32 @@ def resp_rate_windows(clean, s_ds, e_ds, win_s=300, min_cover=0.8):
 
 # ---------------------------------------------------------------- activité
 
+# Pas estimés depuis le MET minute (bug du 08.12 : l'en-tête « state » d'activity_information
+# n'est pas un compteur de pas — il suit l'intensité de l'événement, et la somme sur des
+# événements courts et fréquents gonflait la journée). Calibration : export Oura, 190 jours,
+# pas du jour d'Oura contre minutes par bande de MET (moindres carrés sans constante) :
+# erreur relative médiane 15 %. Une bague au doigt ne distingue pas la marche d'autres
+# gestes (ménage, gym) : c'est une ESTIMATION, affichée comme telle.
+STEPS_MET_LIGHT = 2.0
+STEPS_MET_BRISK = 4.0
+STEPS_PER_MIN_LIGHT = 35.0
+STEPS_PER_MIN_BRISK = 72.0
+
+
+def steps_per_minute(met):
+    """Pas estimés pour une minute au MET donné (0 au repos)."""
+    if met is None or met < STEPS_MET_LIGHT:
+        return 0.0
+    return STEPS_PER_MIN_BRISK if met >= STEPS_MET_BRISK else STEPS_PER_MIN_LIGHT
+
+
 def activity_minutes(con, axis, t0, t1):
     """Bins d'une minute d'activity_information (tag 80) entre t0 et t1 (unix),
     alignés sur la FIN de l'événement : {minute_unix: {"met": float, "steps": float}}.
 
-    Pas : l'octet d'en-tête de l'événement (décodé « state » par open_oura) suit
-    l'intensité minute par minute (r = 0,955 avec le MET moyen, 192 valeurs
-    distinctes, 0 au repos ; open_oura data-recovery-map : « MET-level bins +
-    step counts »). C'est très probablement le nombre de pas de la fenêtre :
-    HYPOTHÈSE non validée par une marche comptée, affichée comme telle. Il est
-    réparti sur les minutes de l'événement au prorata de (MET − 1)+, ou
-    uniformément si toutes sont au repos. Si deux bins tombent dans la même minute
-    (événements consécutifs qui se chevauchent de moins d'1 min), les pas sont
-    additionnés et le MET est celui du dernier bin."""
+    Pas : steps_per_minute(MET) — voir la calibration ci-dessus. Si deux bins tombent
+    dans la même minute (événements consécutifs qui se chevauchent de moins d'1 min),
+    la minute garde le MET du dernier bin et n'est comptée qu'une fois."""
     out = {}
     s_ds = axis.to_ds(t0 - 3600)
     e_ds = axis.to_ds(t1 + 3600)
@@ -671,18 +684,161 @@ def activity_minutes(con, axis, t0, t1):
         end = axis(rt, cap)
         if end is None or not n:
             continue
-        steps = j.get("state")
-        steps = float(steps) if isinstance(steps, (int, float)) and 0 <= steps <= 255 else 0.0
-        w = [max(0.0, (v or 0.0) - 1.0) for v in met]
-        tot = sum(w)
         for i, v in enumerate(met):
             t = end - (n - i) * MET_BIN_S
             if t0 <= t < t1 and v is not None:
-                share = steps * (w[i] / tot if tot > 0 else 1.0 / n)
-                k = int(t // 60) * 60
-                d = out.get(k)       # deux événements peuvent se partager une minute : pas cumulés
-                out[k] = {"met": float(v), "steps": share + (d["steps"] if d else 0.0)}
+                out[int(t // 60) * 60] = {"met": float(v), "steps": steps_per_minute(float(v))}
     return out
+
+
+WALK_RUN_MIN = 2   # серия ходьбы: ≥ 2 соседние минуты с шагами (дизайн шагов 08.12)
+WALK_LONG_MIN = 5  # серия короче — движение по дому, не прогулка
+HOUSE_STEPS_PER_MIN = 12.0  # дома: телефон 70 шагов за 6 «минут ходьбы» кольца (09.12)
+
+
+def walk_kinds(steps):
+    """{minute_unix: шаги} → {minute_unix: "walk" | "house" | None}: серия ≥ WALK_LONG_MIN
+    соседних минут с шагами > 0 — прогулка, WALK_RUN_MIN…WALK_LONG_MIN−1 — по дому,
+    одиночная минута или 0 — None. Минута без ключа или с 0 разрывает серию."""
+    out = {m: None for m in steps}
+    run = []
+    for m in sorted(steps) + [None]:
+        if m is not None and steps[m] > 0 and (not run or run[-1] + 60 == m):
+            run.append(m)
+            continue
+        kind = "walk" if len(run) >= WALK_LONG_MIN else "house" if len(run) >= WALK_RUN_MIN else None
+        for x in run:
+            out[x] = kind
+        run = [m] if m is not None and steps[m] > 0 else []
+    return out
+
+
+def walking_only(steps):
+    """Шаги по сериям walk_kinds: прогулка — как есть, по дому — HOUSE_STEPS_PER_MIN,
+    одиночный всплеск MET (чаще руки: готовка, жесты) — 0."""
+    kinds = walk_kinds(steps)
+    return {m: float(steps[m]) if kinds[m] == "walk"
+            else HOUSE_STEPS_PER_MIN if kinds[m] == "house" else 0.0 for m in steps}
+
+
+PHONE_STEPS_MIN = 20   # интервал телефона короче — шум шагомера, остаётся оценка кольца
+
+
+def merge_phone_steps(grid, phone, min_steps=PHONE_STEPS_MIN):
+    """Шаги шагомера телефона [(start_unix, end_unix, steps)] заменяют оценку кольца
+    в минутах интервала. В сетку идёт доля шагов по числу минут интервала внутри неё;
+    внутри — пропорционально steps_raw кольца, если оно всё 0 — поровну.
+    Возвращает сумму шагов, попавших в сетку."""
+    total = 0.0
+    for start, end, steps in phone:
+        if steps < min_steps or end <= start:
+            continue
+        mins = list(range(int(start // 60) * 60, int(end), 60))
+        inside = [m for m in mins if m in grid]
+        if not inside:
+            continue
+        part = steps * len(inside) / len(mins)
+        raw = sum(grid[m].get("steps_raw") or 0 for m in inside)
+        for m in inside:
+            w = (grid[m].get("steps_raw") or 0) / raw if raw > 0 else 1 / len(inside)
+            grid[m]["steps"] = part * w
+            grid[m]["phone"] = True
+        total += part
+    return total
+
+
+# Автокалибровка шагов кольца по телефону (дизайн 2026-12-08-oura-steps-autocalib)
+CALIB_PHONE_MIN = 300          # интервал телефона короче — не пара
+CALIB_RING_MIN = 100           # оценка кольца в тех же минутах меньше — не пара
+CALIB_RATIO = (0.5, 3.0)       # телефон/кольцо вне диапазона — выброс
+CALIB_MAX_S = 12 * 3600        # интервал длиннее — телефон долго не открывали
+CALIB_SUM_MIN = 1000           # Σ телефона за окно меньше — k = 1
+CALIB_K = (0.7, 2.5)           # верх 2,5: под исправленный телефон кольцо ≈ ×1,9
+CALIB_DAYS = 7
+PHONE_K_RANGE = (0.8, 1.5)     # множитель телефона по эталонной прогулке (ru.steps_calib)
+
+
+def calib_pairs(grid, phone):
+    """Пары калибровки дня: (Σ шагов телефона, Σ оценки кольца g["steps"]) по годным
+    интервалам. Вызывать до merge_phone_steps. В пару идёт доля интервала внутри сетки
+    (как в merge_phone_steps); пороги — к этой доле."""
+    ph_sum = ring_sum = 0.0
+    for start, end, steps in phone:
+        if end <= start or end - start > CALIB_MAX_S:
+            continue
+        mins = list(range(int(start // 60) * 60, int(end), 60))
+        inside = [m for m in mins if m in grid]
+        if not inside:
+            continue
+        part = steps * len(inside) / len(mins)
+        ring = sum(grid[m].get("steps") or 0 for m in inside)
+        if part < CALIB_PHONE_MIN or ring < CALIB_RING_MIN:
+            continue
+        if not CALIB_RATIO[0] <= part / ring <= CALIB_RATIO[1]:
+            continue
+        ph_sum += part
+        ring_sum += ring
+    return ph_sum, ring_sum
+
+
+def steps_k(phone_sum, ring_sum):
+    """Множитель кольца: Σ телефон / Σ кольцо, зажатый в CALIB_K; мало данных — 1."""
+    if phone_sum < CALIB_SUM_MIN or ring_sum <= 0:
+        return 1.0
+    return min(CALIB_K[1], max(CALIB_K[0], phone_sum / ring_sum))
+
+
+def apply_steps_k(grid, k):
+    """Оценка кольца × k в минутах прогулки (g["walk"]), где шаги не от телефона;
+    k выучен на прогулках, к движению по дому не относится."""
+    for g in grid.values():
+        if not g.get("phone") and g.get("walk"):
+            g["steps"] = (g.get("steps") or 0) * k
+
+
+def phone_in(phone, start, end):
+    """Шаги телефона в [start, end]; интервал через границу — по доле секунд перекрытия."""
+    total = 0.0
+    for s, e, steps in phone:
+        if e <= s:
+            continue
+        cut = min(e, end) - max(s, start)
+        if cut > 0:
+            total += steps * cut / (e - s)
+    return total
+
+
+def phone_k_from_walk(phone, start, end, ref_steps):
+    """Эталон (карты) / телефон за ту же прогулку; None — телефона < CALIB_PHONE_MIN
+    или множитель вне PHONE_K_RANGE."""
+    ph = phone_in(phone, start, end)
+    if ph < CALIB_PHONE_MIN:
+        return None
+    k = ref_steps / ph
+    return k if PHONE_K_RANGE[0] <= k <= PHONE_K_RANGE[1] else None
+
+
+STRIDE_K = 0.415               # длина шага ≈ 0,415 роста (ходьба)
+
+
+def steps_from_distance(meters, height_cm):
+    """Эталонные шаги прогулки по пройденным метрам и росту."""
+    return round(meters / (STRIDE_K * height_cm / 100))
+
+
+def scale_phone(phone, k):
+    """Интервалы телефона с шагами × k; k = 1 — как есть."""
+    if k == 1.0:
+        return list(phone)
+    return [(s, e, steps * k) for s, e, steps in phone]
+
+
+def ring_k_label(k):
+    """« (ring ×1.6)» / « (кольцо ×1,6)» или "", если k нет или округлённое до 0,1 равно 1,0."""
+    if k is None or round(k, 1) == 1.0:
+        return ""
+    from ru.i18n import decimal, t
+    return t("ev.ring_k", k=decimal(round(k, 1)))
 
 
 def met_minutes(con, axis, t0, t1):
@@ -848,8 +1004,14 @@ def activity_grid(con, axis, t0, t1, nights=(), rests=(), charges=(), removals=(
             st = "éveil"
         else:
             st = "non porté"
-        grid[m] = {"state": st, "met": met, "steps": a["steps"] if a else 0.0, "motion": mov.get(m, 0)}
+        raw = a["steps"] if a else 0.0
+        grid[m] = {"state": st, "met": met, "steps": raw, "steps_raw": raw, "motion": mov.get(m, 0)}
         m += 60
+    raw = {k: g["steps_raw"] for k, g in grid.items()}
+    walk, kinds = walking_only(raw), walk_kinds(raw)
+    for k, g in grid.items():
+        g["steps"] = walk[k]
+        g["walk"] = kinds[k] == "walk"
     return grid
 
 

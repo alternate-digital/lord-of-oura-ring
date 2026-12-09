@@ -1,0 +1,3 @@
+#!/bin/sh
+# bin/oura <модуль> [аргументы] — python -m <модуль> внутри контейнера oura-web (cwd /app/serveur)
+exec docker exec -i oura-web python -m "$@"

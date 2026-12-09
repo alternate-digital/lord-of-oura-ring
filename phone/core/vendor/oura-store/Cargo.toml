@@ -8,10 +8,10 @@ repository.workspace = true
 
 [dependencies]
 oura-protocol = { path = "../oura-protocol" }
-rusqlite = { version = "0.31" }
+rusqlite = { version = "0.43" }
 serde_json = "1"
 thiserror = "1"
 hex = "0.4"
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
-rusqlite = { version = "0.31", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }

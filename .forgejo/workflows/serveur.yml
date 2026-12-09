@@ -33,11 +33,13 @@ jobs:
       - name: Récupérer le dépôt
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}
+          REF_NAME: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           apt-get update -qq && apt-get install -y -qq git >/dev/null
-          SERVER_URL="${{ github.server_url }}"
-          git clone --depth=1 --branch="${{ github.ref_name }}" \
-            "${SERVER_URL%%://*}://x-access-token:${GITHUB_TOKEN}@${SERVER_URL#*://}/${{ github.repository }}.git" .
+          git clone --depth=1 --branch="${REF_NAME}" \
+            "${SERVER_URL%%://*}://x-access-token:${GITHUB_TOKEN}@${SERVER_URL#*://}/${REPOSITORY}.git" .
           git log -1 --oneline
       - name: Dépendances (mêmes versions que le serveur)
         run: pip install -q "fastapi==0.141.1" "starlette==1.6.0" "httpx==0.28.1"
@@ -52,11 +54,13 @@ jobs:
       - name: Récupérer le dépôt
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}
+          REF_NAME: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
         run: |
           apt-get update -qq && apt-get install -y -qq git >/dev/null
-          SERVER_URL="${{ github.server_url }}"
-          git clone --depth=1 --branch="${{ github.ref_name }}" \
-            "${SERVER_URL%%://*}://x-access-token:${GITHUB_TOKEN}@${SERVER_URL#*://}/${{ github.repository }}.git" .
+          git clone --depth=1 --branch="${REF_NAME}" \
+            "${SERVER_URL%%://*}://x-access-token:${GITHUB_TOKEN}@${SERVER_URL#*://}/${REPOSITORY}.git" .
       - name: Syntaxe de l'interface
         run: node --check serveur/static/app.js
 
@@ -72,10 +76,12 @@ jobs:
       - name: Récupérer le dépôt
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}
+          REF_NAME: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
         run: |
-          SERVER_URL="${{ github.server_url }}"
-          git clone --depth=1 --branch="${{ github.ref_name }}" \
-            "${SERVER_URL%%://*}://x-access-token:${GITHUB_TOKEN}@${SERVER_URL#*://}/${{ github.repository }}.git" .
+          git clone --depth=1 --branch="${REF_NAME}" \
+            "${SERVER_URL%%://*}://x-access-token:${GITHUB_TOKEN}@${SERVER_URL#*://}/${REPOSITORY}.git" .
           git rev-parse HEAD > REVISION
       - name: Clé SSH
         env:

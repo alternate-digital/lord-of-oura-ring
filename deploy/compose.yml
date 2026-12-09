@@ -1,0 +1,27 @@
+# Lord of Oura Ring server (oura-web).
+#   cp deploy/.env.example deploy/.env   # then set OURA_PHONE_TOKEN
+#   docker compose -f deploy/compose.yml up -d --build
+# The server listens on 127.0.0.1:8091 only; put a reverse proxy with TLS in front of it
+# (see deploy/Caddyfile.example). Data lives in ../data (SQLite databases and inbox).
+name: oura
+services:
+  oura-web:
+    # bin/oura, bin/oura-derive.sh and bin/oura-card address the container by this name.
+    container_name: oura-web
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      OURA_RAW_DB: /data/oura.db
+      OURA_DERIVED_DB: /data/derived.db
+      OURA_INBOX: /data/inbox
+      OURA_PHONE_TOKEN: ${OURA_PHONE_TOKEN:?set OURA_PHONE_TOKEN in deploy/.env}
+    ports:
+      - "127.0.0.1:8091:8091"
+    volumes:
+      - ../data:/data
+    restart: unless-stopped
+    mem_limit: 512m

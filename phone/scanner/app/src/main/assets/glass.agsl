@@ -1,0 +1,129 @@
+// Жидкое стекло (прототип spike/glass). Общий код для AGSL (Android 13+) и предпросмотра WebGL.
+// Координаты: fc — пиксель, начало сверху слева. Все uniform'ы задаёт GlassView.
+uniform float2 res;     // размер в пикселях
+uniform float time;     // секунды
+uniform float2 touch;   // точка касания, пиксели
+uniform float press;    // сила вмятины, пружина: 0 — нет, ~1 — палец прижат
+uniform float2 flow;    // смещение от перетаскивания (размешивание)
+uniform float mood;     // 0 — спокойно, 1 — напряжённо (на будущее: стресс)
+
+float2 warp(float2 p, float t) {
+    for (int i = 1; i < 6; i++) {
+        float fi = float(i);
+        p += float2(0.62 / fi * sin(fi * p.y + t * (0.31 + 0.12 * fi) + 0.9 * fi),
+                    0.55 / fi * sin(fi * p.x + t * (0.27 + 0.10 * fi) + 1.7 * fi));
+    }
+    return p;
+}
+
+// Высота стеклянной плёнки 0..1
+float height(float2 p, float t, float2 tp, float pr) {
+    float2 d = p - tp;
+    float r2 = dot(d, d);
+    // палец продавливает стекло и раздвигает потоки (линза)
+    p -= d * pr * 0.55 * exp(-r2 * 7.0);
+    float2 q = warp(p * 2.1 + flow, t);
+    // целые частоты: warp(p + 2πk) = warp(p) + 2πk, значит картина при flow и flow + 2π·(m, n) одна и та же —
+    // бесконечный скролл в любую сторону сам возвращается к исходной («крутим шар»)
+    float h = 0.5 + 0.5 * sin(q.x * 2.0 + q.y * 1.0 + 0.6 * sin(q.y * 2.0 - q.x * 1.0 + t * 0.2));
+    h -= pr * 0.35 * exp(-r2 * 9.0);
+    // кольцевая волна от касания
+    h += pr * 0.07 * sin(sqrt(r2) * 26.0 - t * 7.0) * exp(-sqrt(r2) * 4.0);
+    return h;
+}
+
+float3 film(float th) {
+    // тёплая гамма: синий — пурпур — розовый — оранжевый — жёлтый
+    float x = pow(abs(fract(th * 0.8) * 2.0 - 1.0), 1.4);
+    float3 c = mix(float3(0.10, 0.12, 0.75), float3(0.80, 0.08, 0.75), smoothstep(0.0, 0.3, x));
+    c = mix(c, float3(1.0, 0.22, 0.50), smoothstep(0.3, 0.55, x));
+    c = mix(c, float3(1.0, 0.48, 0.10), smoothstep(0.55, 0.8, x));
+    c = mix(c, float3(1.0, 0.90, 0.20), smoothstep(0.8, 1.0, x));
+    return c;
+}
+
+
+// Прожилки (цвет): тонкая нить тёмного малахита, вплотную к ней с обеих сторон
+// светлый малахит, закручены тем же потоком — перемешиваются. Целые частоты — тот же период 2π по flow.
+// Возвращает (сердцевина, кайма) 0..1.
+float veinA(float2 p, float t) {
+    float2 v = warp(p * 2.1 + flow + float2(1.7, 4.1), t * 0.8);
+    return v.x * 1.0 - v.y * 2.0 + 0.6 * sin(v.x * 1.0 + v.y * 1.0 + t * 0.15);
+}
+
+float2 veins(float2 p, float t, float px) {
+    float2 v = warp(p * 2.1 + flow + float2(1.7, 4.1), t * 0.8);
+    float a = v.x * 1.0 - v.y * 2.0 + 0.6 * sin(v.x * 1.0 + v.y * 1.0 + t * 0.15);
+    // ширина полос — в экранных единицах: где поток растянут, чёрное не расползается в кляксу
+    float e = 2.0 * px;
+    float2 ga = float2(veinA(p + float2(e, 0.0), t) - a, veinA(p + float2(0.0, e), t) - a) / e;
+    float gl = max(length(ga) * 0.15915494, 0.001);      // фаза на единицу p
+    float ph = fract(a * 0.15915494) - 0.5;            // фаза полосы, −0.5..0.5
+    float d = ph / gl;                                 // расстояние поперёк полосы, единицы p
+    float on = smoothstep(0.25, 0.6, 0.5 + 0.5 * sin(v.x * 2.0 + v.y * 1.0 + t * 0.1)); // нить то есть, то тает
+    float bw = min(0.05 / gl, 0.022);                  // чёрная нить не шире 2 % экрана
+    float ww = 0.011;                                  // белая кайма с обеих сторон
+    float aa = px;
+    float blk = smoothstep(-aa, aa, d) * (1.0 - smoothstep(bw - aa, bw + aa, d));
+    float wht = smoothstep(-ww - aa, -ww + aa, d) * (1.0 - smoothstep(bw + ww - aa, bw + ww + aa, d));
+    wht -= blk;
+    return float2(blk, max(wht, 0.0)) * on;
+}
+
+float hash2(float2 c) { return fract(sin(dot(c, float2(127.1, 311.7))) * 43758.5453); }
+
+// Искры малахита: редкие точки вспыхивают и гаснут, сетка ~7 px, у каждой своя фаза.
+float sparkle(float2 fc, float t) {
+    float2 cell = floor(fc / 7.0);
+    float r = hash2(cell);
+    float2 c = (cell + 0.25 + 0.5 * float2(hash2(cell + 17.0), hash2(cell + 41.0))) * 7.0;
+    float d = length(fc - c);
+    float tw = pow(max(sin(t * (1.5 + 2.5 * r) + r * 40.0), 0.0), 24.0);
+    return step(0.4, r) * tw * exp(-d * d * 0.35);
+}
+
+float4 shade(float2 fc) {
+    float s = min(res.x, res.y);
+    float2 p = (fc - 0.5 * res) / s;
+    float2 tp = (touch - 0.5 * res) / s;
+    float t = time * (0.85 + 0.6 * mood);   // «более жидко»
+
+    float e = 1.5 / s;
+    float h = height(p, t, tp, press);
+    float hx = height(p + float2(e, 0.0), t, tp, press);
+    float hy = height(p + float2(0.0, e), t, tp, press);
+    float2 g = float2(hx - h, hy - h) / e;
+
+    float edge0 = 0.07;   // ниже — впадины: тёмная плёнка, не чёрная (чёрное только в прожилках)
+    float body = smoothstep(edge0, edge0 + 0.015, h);
+    float3 n = normalize(float3(-g * 0.14, 1.0));
+    float fres = pow(1.0 - n.z, 1.1);
+    float3 L = normalize(float3(-0.5, -0.7, 0.6));
+    float3 rfl = reflect(-L, n);
+    float spec = pow(max(rfl.z, 0.0), 60.0) + 0.18 * pow(max(rfl.z, 0.0), 6.0);
+    float rim = pow(clamp(1.0 - (h - edge0) * 30.0, 0.0, 1.0), 3.0) * body;
+
+    float th = h * 2.4 + 0.004 * (g.x - g.y) + time * 0.02;
+    float3 col = film(th) * (0.8 + 0.7 * fres) * body;
+    // тёплое свечение из глубины
+    float core = smoothstep(0.8, 1.0, h) * (0.6 + 0.4 * sin(time * 0.7));
+    col += float3(1.0, 0.70, 0.15) * core * (1.0 - fres) * (0.6 + 0.8 * mood);
+    col += float3(1.0, 0.95, 0.85) * (spec * 1.4 + rim * 1.1) * body;
+    // впадины между потоками — глубокая тёмная плёнка
+    col += (float3(0.16, 0.06, 0.30) + film(h * 2.4 + time * 0.02) * 0.22 * smoothstep(0.0, edge0, h)) * (1.0 - body);
+
+    // прожилки внутри стекла: под бликом, поверх плёнки
+    float2 dv = p - tp;
+    float2 vb = veins(p - dv * press * 0.55 * exp(-dot(dv, dv) * 7.0), t, 1.0 / s);   // палец раздвигает и прожилки
+    // малахит: светлая кайма с переливом по полосе, тёмная сердцевина, искры по всей нити
+    float band = 0.5 + 0.5 * sin(th * 9.0 + p.x * 14.0 - p.y * 9.0);
+    float3 mLight = mix(float3(0.10, 0.80, 0.52), float3(0.42, 1.10, 0.78), band);
+    float3 mDark = mix(float3(0.00, 0.20, 0.13), float3(0.02, 0.36, 0.24), band);
+    col = mix(col, mLight, vb.y);
+    col = mix(col, mDark, vb.x);
+    float vm = vb.x + vb.y;
+    col += float3(0.75, 1.25, 1.00) * sparkle(fc, time) * vm * 1.8;
+    col += float3(0.80, 1.00, 0.90) * spec * 0.9 * vm;
+    col = col / (1.0 + col * 0.35);
+    return float4(col, 1.0);
+}
