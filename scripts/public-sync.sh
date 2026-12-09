@@ -14,7 +14,8 @@
 #
 # Environment: OURA_PY (python with the server deps, default python3),
 # ANDROID_HOME, ANDROID_NDK, JAVA_HOME; OURA_PUBLIC_KEEP=1 keeps the work dir;
-# OURA_PUBLIC_SKIP_APK=1 skips the APK build (tests still run).
+# OURA_PUBLIC_SKIP_APK=1 skips the APK build (tests still run);
+# OURA_PUBLIC_TITLE replaces the commit title (default "Release vVERSION").
 set -euo pipefail
 
 VER=${1:-}
@@ -102,7 +103,8 @@ if git -C "$REPO" rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null; then
 else
   PARENT=$(git -C "$REPO" rev-parse "$UPSTREAM^{commit}"); OLD=0000000000000000000000000000000000000000
 fi
-MSG=$(printf 'Release v%s\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n' "$VER")
+TITLE=${OURA_PUBLIC_TITLE:-Release v$VER}
+MSG=$(printf '%s\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n' "$TITLE")
 C=$(GIT_AUTHOR_NAME="$NAME" GIT_AUTHOR_EMAIL="$MAIL" \
     GIT_COMMITTER_NAME="$NAME" GIT_COMMITTER_EMAIL="$MAIL" \
     git -C "$REPO" commit-tree "$TREE" -p "$PARENT" -m "$MSG")

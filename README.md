@@ -133,7 +133,12 @@ Full setup, all environment variables, history import and recovery tracks:
 - **Untrusted input.** History archives are read from the zip without
   extracting to disk, from a whitelist of files with size limits.
 - Found a vulnerability? Please open a private security advisory on GitHub
-  rather than a public issue.
+  or write to cto@alternate.digital rather than opening a public issue.
+
+## Contact
+
+Questions, ideas and feedback: open an issue or discussion here, or write to
+cpo@alternate.digital (product) or cto@alternate.digital (technical and security).
 
 ## Limitations
 

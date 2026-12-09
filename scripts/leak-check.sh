@@ -9,6 +9,9 @@
 #
 # Forbidden list: $OURA_FORBIDDEN (default ~/.config/oura-public/forbidden.txt),
 # one extended regex per line, case-insensitive; it lives outside the repository.
+# Allow list: $OURA_ALLOWED (default ~/.config/oura-public/allowed.txt, optional),
+# one literal string per line (e.g. a contact address the owner chose to
+# publish); it is cut out of a matching line before the forbidden check.
 # Findings are printed as place + rule, never the matched text.
 # Exit: 0 clean, 1 findings, 2 usage or missing list/tool.
 set -u
@@ -19,8 +22,30 @@ command -v gitleaks >/dev/null || { echo "leak-check: gitleaks not installed" >&
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 grep -vE '^\s*(#|$)' "$LIST" > "$W/pats"
 printf '%s\n' 'msg [0-9]{3,5}' >> "$W/pats"
+ALLOW=${OURA_ALLOWED:-$HOME/.config/oura-public/allowed.txt}
+: > "$W/allow"
+[ ! -r "$ALLOW" ] || grep -vE '^\s*(#|$)' "$ALLOW" > "$W/allow"
 found=0
 hit() { echo "$1"; found=1; }
+
+# grep output "place:text" (place = N colon fields) -> places whose text still
+# matches a forbidden pattern after the allowed strings are cut out
+still_forbidden() {
+  python3 -c '
+import re, sys
+n = int(sys.argv[2])
+allow = [l.strip() for l in open(sys.argv[1]) if l.strip()]
+rx = re.compile("|".join(re.escape(a) for a in allow), re.I) if allow else None
+for line in sys.stdin:
+    parts = line.rstrip("\n").split(":", n)
+    if len(parts) <= n:
+        continue
+    text = rx.sub(" ", parts[n]) if rx else parts[n]
+    print(":".join(parts[:n]) + "\0" + text)
+' "$W/allow" "$1" | while IFS= read -r -d '' place && IFS= read -r text; do
+    printf '%s\n' "$text" | grep -qiE -f "$W/pats" && printf '%s\n' "$place"
+  done
+}
 
 leaks_report() {  # gitleaks JSON report -> "secret: place rule"
   python3 - "$1" <<'PY'
@@ -43,7 +68,7 @@ if [ "${1:-}" = "--git" ]; then
 elif [ $# -eq 1 ] && [ -d "$1" ]; then
   DIR=$1
   while IFS= read -r m; do hit "forbidden: ${m#"$DIR"/}"; done < <(
-    grep -rnIiE -f "$W/pats" --exclude-dir=.git "$DIR" | cut -d: -f1,2)
+    grep -rnIiE -f "$W/pats" --exclude-dir=.git "$DIR" | still_forbidden 2)
   gitleaks dir "$DIR" --no-banner --redact -f json -r "$W/gl.json" >/dev/null 2>&1
   rc=$?
   [ "$rc" -le 1 ] || { echo "leak-check: gitleaks failed ($rc)" >&2; exit 2; }
@@ -58,7 +83,7 @@ fi
 git -C "$REPO" rev-parse -q --verify "$REF^{commit}" >/dev/null || { echo "leak-check: no ref $REF" >&2; exit 2; }
 for c in $(git -C "$REPO" rev-list "$REF"); do
   while IFS= read -r m; do hit "forbidden: ${c:0:7}:${m#"$c":}"; done < <(
-    git -C "$REPO" grep -nIiE -f "$W/pats" "$c" -- . | cut -d: -f1-3)
+    git -C "$REPO" grep -nIiE -f "$W/pats" "$c" -- . | still_forbidden 3)
   if git -C "$REPO" log -1 --format='%an%n%ae%n%cn%n%ce%n%B' "$c" | grep -qiE -f "$W/pats"; then
     hit "forbidden: ${c:0:7} commit message or author"
   fi

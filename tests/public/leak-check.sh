@@ -44,6 +44,24 @@ git -C "$g" rm -q name.py; gc -m removed
 out=$("$CHECK" --git "$g" HEAD 2>&1); rc=$?
 [ "$rc" -eq 1 ] && ok "string removed at tip but in history -> 1" || bad "history ref -> $rc: $out"
 
+# allow list: a literal string the owner chose to publish (a contact address)
+# hides the forbidden match inside it, but not a bare match on the same line
+printf 'team@zzforbiddenzz.example\n' > "$T/allowed.txt"
+mkdir -p "$T/allow"
+echo 'Contact: Team@zzforbiddenzz.example' > "$T/allow/README.md"
+out=$(OURA_ALLOWED=$T/allowed.txt "$CHECK" "$T/allow" 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "allowed contact -> 0" || bad "allowed contact -> $rc: $out"
+echo 'Contact: team@zzforbiddenzz.example, see zzforbiddenzz' > "$T/allow/README.md"
+out=$(OURA_ALLOWED=$T/allowed.txt "$CHECK" "$T/allow" 2>&1); rc=$?
+[ "$rc" -eq 1 ] && ok "bare match next to allowed -> 1" || bad "bare match next to allowed -> $rc"
+a=$T/arepo; git init -q "$a"
+echo 'Contact: team@zzforbiddenzz.example' > "$a/README.md"; git -C "$a" add -A
+git -C "$a" -c user.name=t -c user.email=t@example.invalid commit -q -m contact
+out=$(OURA_ALLOWED=$T/allowed.txt "$CHECK" --git "$a" HEAD 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "allowed contact in ref -> 0" || bad "allowed contact in ref -> $rc: $out"
+out=$(OURA_ALLOWED=$T/none.txt "$CHECK" --git "$a" HEAD 2>&1); rc=$?
+[ "$rc" -eq 1 ] && ok "no allow list -> contact reported" || bad "no allow list -> $rc"
+
 out=$(OURA_FORBIDDEN=$T/missing.txt "$CHECK" "$T/clean" 2>&1); rc=$?
 [ "$rc" -eq 2 ] && ok "missing forbidden list -> 2" || bad "missing list -> $rc"
 

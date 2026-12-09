@@ -5,8 +5,9 @@ CI with security scanning, so the checks run locally with one script.
 
 ## Reporting a problem
 
-Open an issue without exploit details and ask for a private channel, or use
-GitHub's private vulnerability reporting if it is enabled for the repository.
+Write to cto@alternate.digital, or use GitHub's private vulnerability
+reporting if it is enabled for the repository. Please do not put exploit
+details in a public issue.
 
 ## Running the checks
 
