@@ -5,6 +5,9 @@ An Android app reads the ring over Bluetooth, your own server turns the raw
 data into sleep, readiness, stress and activity, and nothing leaves the
 machines you control.
 
+**Status: 1.0.0, stable.** Runs reliably in daily use on an Oura Ring 4,
+automated tests pass. Other ring models are untested.
+
 **Why.** The point of this project is to give AI full access to everything
 collected about you: ring data, sleep and activity history, diary factors,
 notes — all in one place. With the whole picture, your assistant can run a

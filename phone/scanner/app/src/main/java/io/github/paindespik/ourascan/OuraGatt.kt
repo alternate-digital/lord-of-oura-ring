@@ -1,5 +1,6 @@
 package io.github.paindespik.ourascan
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
@@ -25,6 +26,9 @@ import android.util.Log
  * Toutes les callbacks GATT arrivent sur [handler] (HandlerThread dédiée) ;
  * le pompage y est donc sérialisé.
  */
+// Only reached after OuraWorker found the ring, which needs the Bluetooth
+// permissions; revoking them makes Android stop the process.
+@SuppressLint("MissingPermission")
 class OuraGatt(
     private val ctx: Context,
     private val ceremony: Boolean,

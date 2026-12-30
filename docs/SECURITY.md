@@ -33,6 +33,13 @@ any check fails and prints `All checks passed` otherwise.
 Needed on `PATH`: `gitleaks`, `semgrep`, `bandit`, `pip-audit`, `osv-scanner`,
 `trivy`; for `--android` also a JDK 17+ and the Android SDK.
 
+## Result for v1.0.0
+
+All checks pass on the release tree, Android lint included; detekt gives style
+remarks only. Lint first reported 19 `MissingPermission` errors on Bluetooth
+calls in `OuraGatt.kt` and `OuraWorker.kt`. They are suppressed in the code with
+a reason: without the permission the ring is not found and no connection starts.
+
 ## Result for v0.13.1
 
 gitleaks, semgrep, bandit, pip-audit, osv-scanner and trivy pass on the release

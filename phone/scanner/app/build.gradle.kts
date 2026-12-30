@@ -23,8 +23,8 @@ android {
         applicationId = "io.github.paindespik.ourascan"
         minSdk = 31
         targetSdk = 36
-        versionCode = 41
-        versionName = "0.13.1"
+        versionCode = 42
+        versionName = "1.0.0"
 
         buildConfigField("String", "OURA_SERVER", "\"${secret("OURA_SERVER")}\"")
         buildConfigField("String", "PHONE_TOKEN", "\"${secret("PHONE_TOKEN", System.getenv("OURA_PHONE_TOKEN") ?: "")}\"")

@@ -2,6 +2,7 @@ package io.github.paindespik.ourascan
 
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.ScanCallback
@@ -80,6 +81,8 @@ class OuraWorker(ctx: Context, private val params: WorkerParameters) : Coroutine
     /** Статус цикла для стекла: bt_off, no_key, no_ring, done, ring_error. */
     private fun out(code: String) = workDataOf("status" to code)
 
+    // Bluetooth calls are inside runCatching: without the permission the ring is simply not found.
+    @SuppressLint("MissingPermission")
     private suspend fun runCycle(appCtx: Context, ceremony: Boolean): Result {
         log("doWork — début${if (ceremony) " [CÉRÉMONIE]" else ""}")
 
@@ -247,6 +250,8 @@ class OuraWorker(ctx: Context, private val params: WorkerParameters) : Coroutine
         return Result.success(out(if (state != "done") "ring_error" else if (configured) "done" else "no_server"))
     }
 
+    // Bluetooth calls are inside runCatching: without the permission the ring is simply not found.
+    @SuppressLint("MissingPermission")
     private suspend fun scanForOura(adapter: BluetoothAdapter, timeoutMs: Long): String? {
         return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
             suspendCancellableCoroutine { cont ->

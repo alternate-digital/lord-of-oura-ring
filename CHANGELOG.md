@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.0
+
+First stable version: runs reliably in daily use on an Oura Ring 4, automated
+tests pass. Tried with one ring and one Android 15 phone; other ring models and
+phones are untested.
+
+No functional changes since 0.13.1; see that section for what is new.
+
 ## 0.13.1
 
 ### Phone app
