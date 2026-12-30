@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.13.1
+
+### Phone app
+
+- Activity: weekly points against your own goal, an Activity bubble, active
+  stretches with labels (house, walk, workout, other), a nudge to move.
+- Food and weight: goal line and zone, weekly treats, guests, your own
+  "if … then …" rules, streaks. Off until you set a goal in settings.
+- Health Connect: reads weight, body fat and lean mass (30 days once, then the
+  last 48 hours). Needs your permission; nothing else is read.
+- Stress by day: browse previous days with arrows.
+- Sleep bubble shows sleep phases; a Ring bubble shows battery, the last ring
+  data and the last server sync.
+- Notifications through your own server: morning review, stress and break
+  hints, activity, evening diary.
+- The evening diary reminder now comes at 19:04 instead of 21:30.
+- Diary: "none" for caffeine, dictation of the free text field (Russian only,
+  needs the speech service), the field stays above the keyboard.
+- Heart rate during movement: the app turns on the ring's exercise heart rate
+  and real steps modes.
+- Settings: bubble background opacity and color, new buttons and font.
+- "Send log" button: the app log goes to your own server, only when you tap it.
+- Fixed: empty server settings are filled from the build defaults on start.
+
+### Server
+
+- New modules: activity points, food and body composition, notification feed,
+  diary dictation, app logs.
+- The morning review waits until the ring has sent at least 20 minutes of data
+  after waking, and is updated if sleep turned out longer.
+- One bad screen interval no longer rejects the whole phone upload.
+- Voice mode: longer pause before a phrase ends, adjustable volume
+  (`OURA_TALK_GAIN`), music pauses during a conversation.
+
+### Upgrade from 0.9.0
+
+Rebuild the server first (`docker compose -f deploy/compose.yml up -d --build`),
+then install the APK over the old one. Missing tables are created on start.
+
 ## 0.9.0 — first public release
 
 Forked from the upstream `retro-ingenieurie-oura-ring` project (ring protocol,

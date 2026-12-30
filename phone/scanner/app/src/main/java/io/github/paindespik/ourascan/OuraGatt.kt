@@ -56,7 +56,7 @@ class OuraGatt(
         val d = adapter?.getRemoteDevice(addr)
             ?: return finish("error", "BT adapter indisponible")
         dev = d
-        Log.i(TAG, "connectGatt $addr auto=$autoConnect${if (ceremony) " [cérémonie]" else ""}")
+        AppLog.i(TAG, "connectGatt $addr auto=$autoConnect${if (ceremony) " [cérémonie]" else ""}")
         gatt = d.connectGatt(ctx, autoConnect, cb, BluetoothDevice.TRANSPORT_LE)
         idleSince = SystemClock.elapsedRealtime()
         // chien de garde : sans lien établi, on rend la main au lieu de
@@ -70,7 +70,7 @@ class OuraGatt(
         if (finished) return
         finished = true
         val raw = runCatching { Core.status() }.getOrDefault("<status KO>")
-        Log.i(TAG, "FIN $state — $detail | status brut = $raw")
+        AppLog.i(TAG, "FIN $state — $detail | status brut = $raw")
         onResult(state, detail)
     }
 
@@ -79,9 +79,9 @@ class OuraGatt(
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     connected = true
-                    Log.i(TAG, "GATT connecté")
+                    AppLog.i(TAG, "GATT connecté")
                     if (ceremony && dev?.bondState != BluetoothDevice.BOND_BONDED) {
-                        Log.i(TAG, "bond SMP (createBond) → attente BOND_BONDED")
+                        AppLog.i(TAG, "bond SMP (createBond) → attente BOND_BONDED")
                         runCatching { dev?.createBond() }
                         pollBond()
                     } else {
@@ -110,12 +110,12 @@ class OuraGatt(
                 ?: return finish("error", "caractéristique notify introuvable")
             writeChar = w
             notifyChar = n
-            Log.i(TAG, "services OK → MTU 512")
+            AppLog.i(TAG, "services OK → MTU 512")
             g.requestMtu(512)
             // fallback : si onMtuChanged ne vient pas (certaines stacks), on avance quand même
             handler.postDelayed({
                 if (!mtuDone && !finished) {
-                    Log.w(TAG, "timeout MTU → on avance avec le MTU actuel")
+                    AppLog.w(TAG, "timeout MTU → on avance avec le MTU actuel")
                     enableNotifications()
                 }
             }, 3000)
@@ -124,7 +124,7 @@ class OuraGatt(
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
             if (mtuDone) return
             mtuDone = true
-            Log.i(TAG, "MTU=$mtu status=$status")
+            AppLog.i(TAG, "MTU=$mtu status=$status")
             enableNotifications()
         }
 
@@ -136,17 +136,17 @@ class OuraGatt(
             }
             idleSince = SystemClock.elapsedRealtime()
             if (ceremony) {
-                Log.i(TAG, "notifications actives → core.startCeremony() + pump")
+                AppLog.i(TAG, "notifications actives → core.startCeremony() + pump")
                 Core.startCeremony()
             } else {
-                Log.i(TAG, "notifications actives → core.startSync() + pump")
+                AppLog.i(TAG, "notifications actives → core.startSync() + pump")
                 Core.startSync()
             }
             pump()
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, ch: BluetoothGattCharacteristic, status: Int) {
-            Log.i(TAG, "write confirmé status=$status")
+            AppLog.i(TAG, "write confirmé status=$status")
             inFlight = false
             idleSince = SystemClock.elapsedRealtime()
             if (status == BluetoothGatt.GATT_SUCCESS) pump()
@@ -184,7 +184,7 @@ class OuraGatt(
                 val bs = dev?.bondState
                 when {
                     bs == BluetoothDevice.BOND_BONDED -> {
-                        Log.i(TAG, "bondé → discoverServices")
+                        AppLog.i(TAG, "bondé → discoverServices")
                         gatt?.discoverServices()
                     }
                     SystemClock.elapsedRealtime() > deadline ->
@@ -211,7 +211,7 @@ class OuraGatt(
             @Suppress("DEPRECATION")
             if (g.writeDescriptor(ccc)) 0 else -1
         }
-        Log.i(TAG, "write CCC rc=$rc (props notify=${n.properties})")
+        AppLog.i(TAG, "write CCC rc=$rc (props notify=${n.properties})")
         if (rc != 0) finish("error", "writeDescriptor CCC rc=$rc")
     }
 

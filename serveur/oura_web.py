@@ -112,6 +112,16 @@ import ru.talk_log  # noqa: E402  (ru: /talk — журнал разговора
 app.include_router(ru.talk_log.router)
 import ru.diary  # noqa: E402  (ru: POST /ingest/diary — вечерний дневник из приложения кольца)
 app.include_router(ru.diary.router)
+import ru.activity  # noqa: E402  (ru: /ingest/activity/label, /ingest/settings — активность в баллах)
+app.include_router(ru.activity.router)
+import ru.alerts  # noqa: E402  (ru: /ingest/alerts — лента уведомлений приложения)
+app.include_router(ru.alerts.router)
+import ru.food  # noqa: E402  (ru: /ingest/body, /ingest/food/* — раздел «Питание»)
+app.include_router(ru.food.router)
+import ru.dictate  # noqa: E402  (ru: POST /ingest/dictate — диктовка комментария дневника)
+app.include_router(ru.dictate.router)
+import ru.applog  # noqa: E402  (ru: POST /ingest/applog — журнал приложения кольца, docs/CHANGES-ru.md)
+app.include_router(ru.applog.router)
 
 
 # ---------------------------------------------------------------- accès aux bases

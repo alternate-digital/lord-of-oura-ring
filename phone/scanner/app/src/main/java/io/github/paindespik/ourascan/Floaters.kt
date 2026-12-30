@@ -56,7 +56,8 @@ class Floaters(homes: List<Home>) {
 
     /** Пятно раскрытого овала: центр и полуоси, пиксели; растянутое (stretch) — почти во весь экран. */
     fun spot(): FloatArray {
-        val k = (opened()?.stretch ?: 0f).coerceIn(0f, 1f)
+        // меню настроек (veil) — 12 строк, ему нужно растянутое пятно
+        val k = if (veil) VEIL_STRETCH else (opened()?.stretch ?: 0f).coerceIn(0f, 1f)
         return floatArrayOf(w * 0.5f, h * (0.45f + 0.03f * k), w * (0.46f + 0.035f * k), h * (0.27f + 0.15f * k))
     }
 
@@ -70,6 +71,9 @@ class Floaters(homes: List<Home>) {
     }
 
     private fun opened(): Body? = bodies.firstOrNull { it.open }
+
+    /** Насколько растянуто пятно меню настроек: 12 строк должны влезть, а овалы — уйти за край. */
+    val VEIL_STRETCH = 0.5f
 
     /** Центр притяжения с блужданием — точка медленно гуляет по зоне; при раскрытом овале — за краем пятна. */
     fun target(b: Body, t: Float): Pair<Float, Float> {

@@ -20,8 +20,11 @@ from talklog import TalkLog
 
 SILENCE = 120.0
 GUARD = 0.3
-BUSY_AFTER = 3.0  # с: окно занято дольше — сказать BUSY_TEXT
+BUSY_AFTER = 20.0  # с: окно занято дольше — сказать BUSY_TEXT; в разговоре окно занято секунды
 BUSY_TEXT = os.environ.get("OURA_TALK_BUSY_TEXT", "Ассистент занят, ответит позже.")
+# После разговора, где хоть одна фраза дошла до сессии, — «[голос] разговор закрыт»:
+# сессия во время разговора только отвечает, долгую работу начинает по этой отметке.
+CLOSED_TEXT = "разговор закрыт"
 CHUNK = 24000  # байт PCM в кадре A: 0,5 с при 24 кГц
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INJECT = os.path.join(ROOT, "bin", "oura-talk-inject")
@@ -76,12 +79,14 @@ class Talkd:
         self.ready = ready or _ready_always
         self.silence, self.guard = silence, guard
         self.busy_after = BUSY_AFTER
+        self.told = False       # BUSY_TEXT уже звучал в этом разговоре
         self.phone = None
         self.queue = PhraseQueue()
         self.worker = None      # задача вставки фраз
         self.speech = None      # текущий ответ (для «стоп»)
         self.after = None       # задача «дождаться конца воспроизведения → listening»
         self.speaking = False
+        self.heard = False      # в этом разговоре фраза дошла до сессии
         self.play_end = 0.0     # оценка конца воспроизведения на телефоне (часы clock)
         self.quiet_until = 0.0  # до этого момента фразы отбрасываются
         self.last = clock()     # последняя активность (для тишины)
@@ -121,6 +126,17 @@ class Talkd:
         if self.speech:
             self.speech.stopped = True
         log("разговор снят")
+        if self.heard:
+            self.heard = False
+            self._spawn(self._closed_note())
+
+    async def _closed_note(self):
+        """После вставки накопленных фраз — отметка конца разговора (если не подключился новый)."""
+        if self.worker and not self.worker.done():
+            await asyncio.wait({self.worker})
+        if self.phone is None and await self._wait_ready() == 0 and self.phone is None:
+            code = await self.inject(CLOSED_TEXT)
+            log(f"отметка «{CLOSED_TEXT}», код {code}")
 
     async def _close(self, ph, reason):
         await ph.state("closed", reason=reason)
@@ -156,6 +172,7 @@ class Talkd:
             code = await self.inject(t)
             self.last = self.clock()
             log(f"фраза {len(t)} знаков → вставка, код {code}")
+            self.heard = self.heard or code == 0
             if self.speaking:
                 continue
             if code == 0:
@@ -164,15 +181,14 @@ class Talkd:
                 await self._state("listening", warn="busy")
 
     async def _wait_ready(self):
-        """Ждёт свободное окно; занято дольше busy_after — один раз BUSY_TEXT.
+        """Ждёт свободное окно; занято дольше busy_after — BUSY_TEXT, один раз за разговор.
         Код 1 (окно не освободилось за OURA_TALK_WAIT) — ждать дальше, фразы не терять."""
-        told = False
         while True:
             task = asyncio.ensure_future(self.ready())
-            if not told:
+            if not self.told:
                 done, _ = await asyncio.wait({task}, timeout=self.busy_after)
                 if not done:
-                    told = True
+                    self.told = True
                     log("окно занято — BUSY_TEXT")
                     await self._busy_note()
             code = await task
@@ -274,6 +290,8 @@ class Talkd:
             await self._close(old, "replaced")
         self.phone = ph
         self.speaking = False
+        self.heard = False
+        self.told = False
         self.quiet_until = 0.0
         self.last = self.clock()
         log("телефон подключён")

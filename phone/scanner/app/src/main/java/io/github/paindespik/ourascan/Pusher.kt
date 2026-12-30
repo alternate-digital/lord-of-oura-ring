@@ -3,7 +3,6 @@ package io.github.paindespik.ourascan
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
 import android.content.Context
-import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -73,6 +72,17 @@ object Pusher {
     /** Статус отправки, когда адрес или токен сервера не заданы в настройках. */
     const val NOT_CONFIGURED = "server not configured"
 
+    /** Тело POST /ingest/settings, сохранённое без сети (prefs «oura»); досылает OuraWorker. */
+    const val SETTINGS_PENDING = "settings_pending"
+    /** prefs: мс последнего удачного обмена с сервером (phone или today) — пузырь «Кольцо». */
+    const val SERVER_AT = "server_at"
+
+    /** Эндпоинты активности (ru); пути — здесь, чтобы не трогать Config авторов. */
+    private const val LABEL_PATH = "/ingest/activity/label"
+    internal const val SETTINGS_PATH = "/ingest/settings"
+    private const val ALERTS_PATH = "/ingest/alerts"
+    private const val STRESS_PATH = "/ingest/stress?day="
+
     /** Запрос к серверу из настроек: адрес + путь и заголовок X-Oura-Token. */
     internal fun request(server: Server, path: String): Request.Builder =
         Request.Builder().url(server.url + path).header("X-Oura-Token", server.token)
@@ -127,18 +137,19 @@ object Pusher {
                 val body = r.body?.string()?.take(300) ?: ""
                 if (r.isSuccessful && body.contains("\"screen_added\"")) {
                     intervals.lastOrNull()?.let { prefs.edit().putLong("last_screen_sent", it.second * 1000).apply() }
+                    prefs.edit().putLong(SERVER_AT, System.currentTimeMillis()).apply()
                     if (body.contains("\"steps_added\"")) stepLock.withLock {
                         val left = dropSent(decodeStepQueue(prefs.getString("steps_queue", null)), stepQueue)
                         prefs.edit().putString("steps_queue", encodeStepQueue(left)).apply()
                     }
-                    Log.i(TAG, "phone OK: $body")
+                    AppLog.i(TAG, "phone OK: $body")
                     return@withContext L10n.t("push.ok", intervals.size, stepQueue.sumOf { it.third }, batteryPct?.toString() ?: "—")
                 }
-                Log.w(TAG, "phone KO: HTTP ${r.code} $body")
+                AppLog.w(TAG, "phone KO: HTTP ${r.code} $body")
                 return@withContext L10n.t("push.http", r.code)
             }
         } catch (e: Exception) {
-            Log.w(TAG, "phone exception: $e")
+            AppLog.w(TAG, "phone exception: $e")
             L10n.t("push.err", e.toString())
         }
     }
@@ -180,6 +191,22 @@ object Pusher {
     private val trackClient by lazy { client.newBuilder().readTimeout(120, TimeUnit.SECONDS).build() }
 
     /** POST /ingest/diary: ответы вечернего дневника (Diary.body). true — сервер принял (2xx с "answered"). */
+    /** POST /ingest/dictate: PCM s16le 16 кГц → распознанный текст; null — нет сервера, сети или STT. */
+    suspend fun dictate(ctx: Context, pcm: ByteArray): String? = withContext(Dispatchers.IO) {
+        val server = ServerPrefs.load(ctx) ?: return@withContext null
+        val req = request(server, Config.DICTATE_PATH)
+            .post(pcm.toRequestBody("application/octet-stream".toMediaType())).build()
+        try {
+            client.newCall(req).execute().use { r ->
+                if (r.isSuccessful) Dictation.parse(r.body?.string())
+                else { AppLog.w(TAG, "dictate KO: HTTP ${r.code}"); null }
+            }
+        } catch (e: Exception) {
+            AppLog.w(TAG, "dictate exception: $e")
+            null
+        }
+    }
+
     suspend fun postDiary(ctx: Context, body: String): Boolean = withContext(Dispatchers.IO) {
         val server = ServerPrefs.load(ctx) ?: return@withContext false
         val req = request(server, Config.DIARY_PATH)
@@ -189,12 +216,152 @@ object Pusher {
             client.newCall(req).execute().use { r ->
                 val resp = r.body?.string()?.take(300) ?: ""
                 if (r.isSuccessful && resp.contains("\"answered\"")) return@withContext true
-                Log.w(TAG, "diary KO: HTTP ${r.code} $resp")
+                AppLog.w(TAG, "diary KO: HTTP ${r.code} $resp")
                 false
             }
         } catch (e: Exception) {
-            Log.w(TAG, "diary exception: $e")
+            AppLog.w(TAG, "diary exception: $e")
             false
+        }
+    }
+
+    /** POST /ingest/activity/label: метка отрезка {start, kind}; true — сервер принял (2xx с "ok"). */
+    suspend fun postLabel(ctx: Context, start: Long, kind: String): Boolean = withContext(Dispatchers.IO) {
+        val server = ServerPrefs.load(ctx) ?: return@withContext false
+        val body = JSONObject().put("start", start).put("kind", kind).toString()
+        val req = request(server, LABEL_PATH)
+            .post(body.toRequestBody("application/json".toMediaType()))
+            .build()
+        try {
+            client.newCall(req).execute().use { r ->
+                val resp = r.body?.string()?.take(300) ?: ""
+                if (r.isSuccessful && resp.contains("\"ok\"")) return@withContext true
+                AppLog.w(TAG, "label KO: HTTP ${r.code} $resp")
+                false
+            }
+        } catch (e: Exception) {
+            AppLog.w(TAG, "label exception: $e")
+            false
+        }
+    }
+
+    /** POST /ingest/settings: цель недели, возраст, tg_notify; тело строит вызывающий (ServerSettingsActivity). */
+    suspend fun postSettings(ctx: Context, body: String): Boolean = withContext(Dispatchers.IO) {
+        val server = ServerPrefs.load(ctx) ?: return@withContext false
+        val req = request(server, SETTINGS_PATH)
+            .post(body.toRequestBody("application/json".toMediaType()))
+            .build()
+        try {
+            client.newCall(req).execute().use { r ->
+                val resp = r.body?.string()?.take(300) ?: ""
+                if (r.isSuccessful && resp.contains("\"week_goal\"")) return@withContext true
+                AppLog.w(TAG, "settings KO: HTTP ${r.code} $resp")
+                false
+            }
+        } catch (e: Exception) {
+            AppLog.w(TAG, "settings exception: $e")
+            false
+        }
+    }
+
+    /** Пути питания (ru.food): отметки и вес; очередь — FoodQueue, досылка — OuraWorker. */
+    internal const val FOOD_BODY_PATH = "/ingest/body"
+    internal const val FOOD_MARK_PATH = "/ingest/food/mark"
+    internal const val FOOD_SETTINGS_PATH = "/ingest/food/settings"
+
+    /** Журнал приложения (ru.applog, 0.13.0): текст с шапкой, ответ {"name","bytes"}. */
+    internal const val APPLOG_PATH = "/ingest/applog"
+
+    /** Один запрос питания: текст ответа при 2xx, иначе null (сеть, 4xx, старый сервер). */
+    private suspend fun foodCall(ctx: Context, method: String, path: String, body: String?): String? =
+        foodExchange(ctx, method, path, body)?.let { (code, resp) -> resp.takeIf { code in 200..299 } }
+
+    /** Запрос питания: (HTTP-код, тело) или null — нет сервера в настройках или сети. */
+    private suspend fun foodExchange(ctx: Context, method: String, path: String, body: String?): Pair<Int, String>? =
+        withContext(Dispatchers.IO) {
+            val server = ServerPrefs.load(ctx) ?: return@withContext null
+            val b = request(server, path)
+            val req = when (method) {
+                "GET" -> b.get()
+                "DELETE" -> b.delete()
+                else -> b.post((body ?: "").toRequestBody("application/json".toMediaType()))
+            }.build()
+            try {
+                client.newCall(req).execute().use { r ->
+                    val resp = r.body?.string() ?: ""
+                    if (!r.isSuccessful) AppLog.w(TAG, "food KO: HTTP ${r.code} ${resp.take(200)}")
+                    r.code to resp
+                }
+            } catch (e: Exception) {
+                AppLog.w(TAG, "food exception: $e")
+                null
+            }
+        }
+
+    /** POST /ingest/body: ответ {stored, weight} или null — вызывающий кладёт тело в FoodQueue. */
+    suspend fun postBody(ctx: Context, body: String): JSONObject? =
+        foodJson(foodCall(ctx, "POST", FOOD_BODY_PATH, body))
+
+    /** POST /ingest/food/mark: ответ add_mark {id, kind, text, treats} или null — в FoodQueue. */
+    suspend fun postMark(ctx: Context, body: String): JSONObject? =
+        foodJson(foodCall(ctx, "POST", FOOD_MARK_PATH, body))
+
+    /** POST /ingest/food/mark/{id}: метка к уже записанной отметке «из запаса». */
+    suspend fun postMarkWhat(ctx: Context, id: Long, what: String): JSONObject? =
+        foodJson(foodCall(ctx, "POST", "$FOOD_MARK_PATH/$id", JSONObject().put("what", what).toString()))
+
+    /** DELETE /ingest/food/mark/{id}: отмена ошибочного касания. */
+    suspend fun deleteMark(ctx: Context, id: Long): JSONObject? =
+        foodJson(foodCall(ctx, "DELETE", "$FOOD_MARK_PATH/$id", null))
+
+    /** GET /ingest/food/settings: тело для экрана настроек; null — сбой или старый сервер. */
+    suspend fun fetchFoodSettings(ctx: Context): String? =
+        foodCall(ctx, "GET", FOOD_SETTINGS_PATH, null)?.takeIf { it.contains("\"rules\"") }
+
+    /** POST /ingest/food/settings: ответ сервера или null — вызывающий кладёт тело в FoodQueue. */
+    suspend fun postFoodSettings(ctx: Context, body: String): JSONObject? =
+        foodJson(foodCall(ctx, "POST", FOOD_SETTINGS_PATH, body))
+
+    /** Досылка записи FoodQueue по её пути; true — запись закрыта (принята или отвергнута навсегда, [FoodQueue.settled]). */
+    suspend fun replayFood(ctx: Context, item: FoodQueue.Item): Boolean =
+        FoodQueue.settled(foodExchange(ctx, "POST", item.path, item.body)?.first)
+
+    private fun foodJson(s: String?): JSONObject? = s?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    /**
+     * POST /ingest/applog: журнал приложения по кнопке в настройках (text/plain, токен как у
+     * остальных). HTTP-код ответа; null — сервер не настроен или нет сети.
+     */
+    suspend fun postAppLog(ctx: Context, text: String): Int? = withContext(Dispatchers.IO) {
+        val server = ServerPrefs.load(ctx) ?: return@withContext null
+        val req = request(server, APPLOG_PATH)
+            .post(text.toRequestBody("text/plain; charset=utf-8".toMediaType()))
+            .build()
+        try {
+            client.newCall(req).execute().use { r ->
+                if (!r.isSuccessful) AppLog.w(TAG, "applog KO: HTTP ${r.code} ${r.body?.string()?.take(200) ?: ""}")
+                r.code
+            }
+        } catch (e: Exception) {
+            AppLog.w(TAG, "applog exception: $e")
+            null
+        }
+    }
+
+    /** GET /ingest/alerts?since=<id>: тело без обрезки для AppAlert.parse; null — сбой или старый сервер. */
+    suspend fun fetchAlerts(ctx: Context, since: Long): String? = withContext(Dispatchers.IO) {
+        val server = ServerPrefs.load(ctx) ?: return@withContext null
+        val req = request(server, "$ALERTS_PATH?since=$since").get().build()
+        try {
+            client.newCall(req).execute().use { r ->
+                val body = r.body?.string() ?: ""
+                if (r.isSuccessful && body.contains("\"alerts\"")) return@withContext body
+                AppLog.w(TAG, "alerts KO: HTTP ${r.code} ${body.take(200)}")
+                null
+            }
+        } catch (e: Exception) {
+            AppLog.w(TAG, "alerts exception: $e")
+            null
         }
     }
 
@@ -215,14 +382,32 @@ object Pusher {
                     ctx.getSharedPreferences("oura", Context.MODE_PRIVATE).edit()
                         .putString("today_json", body)
                         .putLong("today_at", System.currentTimeMillis())
+                        .putLong(SERVER_AT, System.currentTimeMillis())
                         .apply()
                     return@withContext body
                 }
-                Log.w(TAG, "today KO: HTTP ${r.code} ${body.take(200)}")
+                AppLog.w(TAG, "today KO: HTTP ${r.code} ${body.take(200)}")
                 null
             }
         } catch (e: Exception) {
-            Log.w(TAG, "today exception: $e")
+            AppLog.w(TAG, "today exception: $e")
+            null
+        }
+    }
+
+    /** GET /ingest/stress?day= — стресс прошлого дня для стрелок ‹ ›; сбой — null. */
+    suspend fun fetchStress(ctx: Context, day: String): Stress? = withContext(Dispatchers.IO) {
+        val server = ServerPrefs.load(ctx) ?: return@withContext null
+        val req = request(server, STRESS_PATH + java.net.URLEncoder.encode(day, "UTF-8")).get().build()
+        try {
+            client.newCall(req).execute().use { r ->
+                val body = r.body?.string() ?: ""
+                val st = if (r.isSuccessful) TodayParser.stressOf(body) else null
+                if (st == null) AppLog.w(TAG, "stress $day KO: HTTP ${r.code} ${body.take(200)}")
+                st
+            }
+        } catch (e: Exception) {
+            AppLog.w(TAG, "stress exception: $e")
             null
         }
     }
@@ -241,7 +426,7 @@ object Pusher {
             client.newCall(req).execute().use { r ->
                 val body = r.body
                 if (!r.isSuccessful || body == null) {
-                    Log.w(TAG, "voice $id KO: HTTP ${r.code}")
+                    AppLog.w(TAG, "voice $id KO: HTTP ${r.code}")
                     return@withContext null
                 }
                 var total = 0L
@@ -264,7 +449,7 @@ object Pusher {
                 dst
             }
         } catch (e: Exception) {
-            Log.w(TAG, "voice $id exception: $e")
+            AppLog.w(TAG, "voice $id exception: $e")
             part.delete()
             dst.delete()
             null
@@ -287,7 +472,7 @@ object Pusher {
             trackClient.newCall(req).execute().use { r ->
                 val body = r.body
                 if (!r.isSuccessful || body == null) {
-                    Log.w(TAG, "recovery ${t.id} KO: HTTP ${r.code}")
+                    AppLog.w(TAG, "recovery ${t.id} KO: HTTP ${r.code}")
                     return@withContext null
                 }
                 var total = 0L
@@ -313,7 +498,7 @@ object Pusher {
                 dst
             }
         } catch (e: Exception) {
-            Log.w(TAG, "recovery ${t.id} exception: $e")
+            AppLog.w(TAG, "recovery ${t.id} exception: $e")
             part.delete()
             null
         }
@@ -353,7 +538,7 @@ object Pusher {
                     // Le serveur répond {"inserted":N,...} : l'exiger évite de
                     // prendre une page intermédiaire quelconque pour un succès.
                     if (r.isSuccessful && body.contains("\"inserted\"")) {
-                        Log.i(TAG, "push OK: $body")
+                        AppLog.i(TAG, "push OK: $body")
                         return@withContext "push OK (HTTP ${r.code})"
                     }
                     lastErr = if (r.isSuccessful) {
@@ -361,11 +546,11 @@ object Pusher {
                     } else {
                         "HTTP ${r.code} $body"
                     }
-                    Log.w(TAG, "push KO (tentative $attempt): $lastErr")
+                    AppLog.w(TAG, "push KO (tentative $attempt): $lastErr")
                 }
             } catch (e: Exception) {
                 lastErr = e.toString()
-                Log.w(TAG, "push exception (tentative $attempt): $lastErr")
+                AppLog.w(TAG, "push exception (tentative $attempt): $lastErr")
             }
             Thread.sleep(5000)
         }

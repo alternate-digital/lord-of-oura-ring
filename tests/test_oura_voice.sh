@@ -26,6 +26,13 @@ check "день" "$(sed -n 2p "$T/args")" 2026-12-08
 dur=$(sed -n 3p "$T/args")
 check "длительность числом ≈ 2 с" "$(python3 -I -c 'import sys; d=float(sys.argv[1]); print("ok" if 1.5 <= d <= 2.5 else d)' "$dur" 2>&1)" ok
 
+export OURA_VOICE_CMD="cat >/dev/null; printf '%s\n' \"\$@\" >'$T/args2'; echo 8"
+out=$("$CMD" food 2026-12-10 "$T/a.mp3")
+check "вид food: код" $? 0
+check "вид food: печатает id" "$out" 8
+check "вид food дошёл до публикации" "$(sed -n 1p "$T/args2")" food
+check "день food" "$(sed -n 2p "$T/args2")" 2026-12-10
+
 export OURA_VOICE_CMD="cat >/dev/null; echo плохо >&2; exit 2"
 "$CMD" night 2026-12-08 "$T/a.mp3" >/dev/null 2>&1; check "ошибка публикации → код команды" $? 2
 

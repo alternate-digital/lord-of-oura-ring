@@ -22,11 +22,13 @@ def msk(s):
 
 
 def derived(nights=()):
+    """sleep_scores: (night, end) — кольцо прислало 30 мин после конца сна; (night, end, data) — конец данных."""
     con = sqlite3.connect(":memory:")
     con.execute("CREATE TABLE sleep_scores (night TEXT PRIMARY KEY, start_unix INTEGER, stop_unix INTEGER,"
-                " onset_unix INTEGER, end_unix INTEGER)")
-    for n, end in nights:
-        con.execute("INSERT INTO sleep_scores VALUES (?, 0, ?, 0, ?)", (n, end, end))
+                " onset_unix INTEGER, end_unix INTEGER, ring_data_unix INTEGER)")
+    for n, end, *data in nights:
+        data = data[0] if data else (end + 1800 if end else None)
+        con.execute("INSERT INTO sleep_scores VALUES (?, 0, ?, 0, ?, ?)", (n, end, end, data))
     return con
 
 
@@ -75,6 +77,10 @@ def kinds(items):
     return [i["kind"] for i in items]
 
 
+def night_kinds(items):
+    return [k for k in kinds(items) if k.startswith("night")]
+
+
 class NightTest(unittest.TestCase):
     def test_night_after_5am_only(self):
         con = derived([("2026-12-08", msk("2026-12-08 04:30"))])
@@ -99,6 +105,101 @@ class NightTest(unittest.TestCase):
 
     def test_empty_derived(self):
         self.assertEqual(pend(sqlite3.connect(":memory:"), msk("2026-12-08 22:00")), [])
+
+    # --- разбор после подъёма, а не по первой синхронизации ночью
+    def test_night_waits_for_20_min_of_ring_data_after_sleep(self):
+        # 15.12: в 05:40 кольцо прислало данные ровно до конца сна 05:12 — он ещё спал
+        con = derived([("2026-12-15", msk("2026-12-15 05:12"), msk("2026-12-15 05:12"))])
+        self.assertEqual(kinds(pend(con, msk("2026-12-15 05:40"))), [])
+        con.execute("UPDATE sleep_scores SET ring_data_unix=?", (msk("2026-12-15 05:31"),))
+        self.assertEqual(kinds(pend(con, msk("2026-12-15 05:45"))), [])
+        con.execute("UPDATE sleep_scores SET ring_data_unix=?", (msk("2026-12-15 05:32"),))
+        self.assertEqual(pend(con, msk("2026-12-15 05:50")),
+                         [{"kind": "night", "key": "2026-12-15", "text": "[oura] ночь 15.12 готова"}])
+
+    def test_night_without_ring_data_end_waits(self):
+        con = derived([("2026-12-15", msk("2026-12-15 08:00"), None)])
+        self.assertEqual(night_kinds(pend(con, msk("2026-12-15 09:00"))), [])
+
+    def test_night_partial_at_noon(self):
+        con = derived([("2026-12-15", msk("2026-12-15 09:33"), msk("2026-12-15 09:40"))])
+        self.assertEqual(kinds(pend(con, msk("2026-12-15 11:55"))), [])
+        self.assertEqual(pend(con, msk("2026-12-15 12:00")),
+                         [{"kind": "night", "key": "2026-12-15",
+                           "text": "[oura] ночь 15.12 готова (данные неполные)"}])
+        notify.mark_sent(con, "night", "2026-12-15", msk("2026-12-15 12:00"))
+        self.assertEqual(kinds(pend(con, msk("2026-12-15 12:05"))), [])
+
+    def phone(self, con, a, b, steps=None):
+        from ru.schema import ensure_ru_schema
+        ensure_ru_schema(con)
+        if steps is None:
+            con.execute("INSERT INTO screen_intervals VALUES (?, ?)", (msk(a), msk(b)))
+        else:
+            con.execute("INSERT INTO phone_steps VALUES (?, ?, ?)", (msk(a), msk(b), steps))
+
+    def test_phone_awake_but_ring_stale_asks_app_to_sync(self):
+        con = derived([("2026-12-15", msk("2026-12-15 05:12"), msk("2026-12-15 05:12"))])
+        self.phone(con, "2026-12-15 03:00", "2026-12-15 03:02")           # ночью — не в счёт
+        self.phone(con, "2026-12-15 09:45", "2026-12-15 09:50")
+        self.assertEqual(night_kinds(pend(con, msk("2026-12-15 09:50"))), [])  # 5 мин телефона мало
+        self.assertIsNone(con.execute("SELECT 1 FROM app_alerts WHERE kind='night_sync'").fetchone())
+        self.phone(con, "2026-12-15 09:58", "2026-12-15 10:04", steps=120)
+        now = msk("2026-12-15 10:05")
+        self.assertEqual(night_kinds(pend(con, now)), [])                   # в Telegram не идёт
+        row = con.execute("SELECT key, title, text FROM app_alerts WHERE kind='night_sync'").fetchone()
+        self.assertEqual(row, ("2026-12-15:sync", "Синхронизируй кольцо",
+                               "нажми «Обновить», чтобы собрать утренний разбор"))
+        pend(con, now + 600)                                                # один раз за ночь
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM app_alerts WHERE kind='night_sync'").fetchone()[0], 1)
+
+    def test_phone_screen_after_wake_is_enough(self):
+        con = derived([("2026-12-15", msk("2026-12-15 05:12"), msk("2026-12-15 05:12"))])
+        self.phone(con, "2026-12-15 05:20", "2026-12-15 05:35")
+        pend(con, msk("2026-12-15 05:40"))
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM app_alerts WHERE kind='night_sync'").fetchone()[0], 1)
+
+    def test_night_fix_when_sleep_continued_after_report(self):
+        # 14.12: в 05:10 конец сна 04:21 и данные до 05:00 — разбор ушёл; потом снова уснул до 05:24
+        con = derived([("2026-12-14", msk("2026-12-14 04:21"), msk("2026-12-14 05:00"))])
+        now = msk("2026-12-14 05:10")
+        self.assertEqual(kinds(pend(con, now)), ["night"])
+        notify.mark_sent(con, "night", "2026-12-14", now)
+        con.execute("UPDATE sleep_scores SET end_unix=?, ring_data_unix=?",
+                    (msk("2026-12-14 05:24"), msk("2026-12-14 05:30")))
+        self.assertEqual(kinds(pend(con, msk("2026-12-14 05:35"))), [])     # новые данные — ещё 6 мин
+        con.execute("UPDATE sleep_scores SET ring_data_unix=?", (msk("2026-12-14 05:50"),))
+        key = f"2026-12-14@{msk('2026-12-14 05:24')}"
+        self.assertEqual(pend(con, msk("2026-12-14 05:55")),
+                         [{"kind": "night_fix", "key": key, "text": "[oura] поправка ночи 14.12: подъём 05:24"}])
+        row = con.execute("SELECT title, text FROM app_alerts WHERE kind='night_fix'").fetchone()
+        self.assertEqual(row, ("Утренний разбор обновлён", "подъём в 05:24 — открой разбор"))
+        notify.mark_sent(con, "night_fix", key, msk("2026-12-14 05:55"))
+        self.assertEqual(kinds(pend(con, msk("2026-12-14 06:00"))), [])
+        # сдвиг меньше 15 мин от последней поправки — молчим; больше — новая поправка
+        con.execute("UPDATE sleep_scores SET end_unix=?, ring_data_unix=?",
+                    (msk("2026-12-14 05:35"), msk("2026-12-14 06:10")))
+        self.assertEqual(kinds(pend(con, msk("2026-12-14 06:15"))), [])
+        con.execute("UPDATE sleep_scores SET end_unix=?, ring_data_unix=?",
+                    (msk("2026-12-14 06:40"), msk("2026-12-14 07:05")))
+        self.assertEqual(kinds(pend(con, msk("2026-12-14 07:10"))), ["night_fix"])
+
+    def test_night_fix_for_report_sent_before_the_rule(self):
+        # 15.12: разбор ушёл в 05:40 старым правилом (конца сна при отправке не помним) — база = время отправки
+        con = derived([("2026-12-15", msk("2026-12-15 05:12"), msk("2026-12-15 05:12"))])
+        notify.mark_sent(con, "night", "2026-12-15", msk("2026-12-15 05:40"))
+        con.execute("DELETE FROM notify_night")
+        con.execute("UPDATE sleep_scores SET end_unix=?, ring_data_unix=?",
+                    (msk("2026-12-15 09:33"), msk("2026-12-15 09:55")))
+        self.assertEqual(pend(con, msk("2026-12-15 10:00")),
+                         [{"kind": "night_fix", "key": f"2026-12-15@{msk('2026-12-15 09:33')}",
+                           "text": "[oura] поправка ночи 15.12: подъём 09:33"}])
+
+    def test_no_fix_when_end_unchanged(self):
+        con = derived([("2026-12-08", msk("2026-12-08 06:30"))])
+        now = msk("2026-12-08 07:00")
+        notify.mark_sent(con, "night", "2026-12-08", now)
+        self.assertEqual(kinds(pend(con, now + 3600)), [])
 
 
 class DiaryNoteTest(unittest.TestCase):
@@ -137,6 +238,97 @@ class DiaryNoteTest(unittest.TestCase):
         self.assertEqual(kinds(pend(con, msk("2026-12-09 21:40"))), [])
 
 
+class DiaryRemindTest(unittest.TestCase):
+    """Дневник за день пуст к 20:04 МСК — напоминание в Telegram, не в ленту приложения."""
+
+    def used(self, con, day="2026-12-10"):
+        con.execute("INSERT INTO factors VALUES (?, 'walk', '1', 'app', 0)", (day,))
+        return con
+
+    def remind(self, con, at, tg_notify=True):
+        con.execute("INSERT OR REPLACE INTO activity_settings (id, week_goal, tg_notify, updated_unix)"
+                    " VALUES (1, 600, ?, 0)", (int(tg_notify),))
+        return [i for i in pend(con, msk(at)) if i["kind"] == "diary_remind"]
+
+    def test_window_from_2004(self):
+        con = self.used(full())
+        self.assertEqual(self.remind(con, "2026-12-13 20:03"), [])
+        self.assertEqual(self.remind(con, "2026-12-13 20:04"),
+                         [{"kind": "diary_remind", "key": "2026-12-13",
+                           "text": "[oura] дневник 13.12 не заполнен"}])
+        self.assertEqual(len(self.remind(con, "2026-12-13 23:50")), 1)
+        self.assertEqual(self.remind(con, "2026-12-14 00:10"), [])   # ночью не будим
+        self.assertEqual(self.remind(con, "2026-12-14 12:00"), [])
+
+    def test_not_when_answered(self):
+        con = self.used(full())
+        con.execute("INSERT INTO factors VALUES ('2026-12-13', 'walk', '1', 'app', ?)", (msk("2026-12-13 19:30"),))
+        self.assertEqual(self.remind(con, "2026-12-13 20:10"), [])
+
+    def test_once_and_always_tg(self):
+        con = self.used(full())
+        self.assertEqual(len(self.remind(con, "2026-12-13 20:10", tg_notify=False)), 1)
+        notify.mark_sent(con, "diary_remind", "2026-12-13", msk("2026-12-13 20:10"))
+        self.assertEqual(self.remind(con, "2026-12-13 20:15"), [])
+
+    def test_not_in_app_feed(self):
+        con = self.used(full())
+        self.remind(con, "2026-12-13 20:10")
+        self.assertIsNone(con.execute("SELECT 1 FROM app_alerts WHERE kind = 'diary_remind'").fetchone())
+
+    def test_silent_without_app_diary_for_14_days(self):
+        self.assertEqual(self.remind(full(), "2026-12-13 20:10"), [])
+        self.assertEqual(self.remind(self.used(full(), "2026-11-28"), "2026-12-13 20:10"), [])
+        con = full()
+        con.execute("INSERT INTO factors VALUES ('2026-12-12', 'note', 'x', 'tg', 0)")
+        self.assertEqual(self.remind(con, "2026-12-13 20:10"), [])
+
+
+class DiaryAskTest(unittest.TestCase):
+    """19:04 МСК, дневник за день пуст — уведомление приложения через ленту, не Telegram."""
+
+    def ask(self, con, at):
+        pend(con, msk(at))
+        return con.execute("SELECT key, title, text FROM app_alerts WHERE kind = 'diary_ask'").fetchall()
+
+    def test_from_1904_once_a_day(self):
+        con = full()
+        self.assertEqual(self.ask(con, "2026-12-13 19:03"), [])
+        self.assertEqual(self.ask(con, "2026-12-13 19:04"),
+                         [("2026-12-13", "Вечерний дневник", "Как прошёл вечер? Пара ответов для сна")])
+        self.assertEqual(len(self.ask(con, "2026-12-13 23:00")), 1)
+        self.assertEqual(len(self.ask(con, "2026-12-14 00:30")), 1)      # ночью не зовём
+        self.assertEqual(len(self.ask(con, "2026-12-14 19:10")), 2)
+
+    def test_not_when_answered(self):
+        con = full()
+        con.execute("INSERT INTO factors VALUES ('2026-12-13', 'walk', '1', 'tg', 0)")
+        self.assertEqual(self.ask(con, "2026-12-13 19:30"), [])
+
+    def test_not_in_telegram(self):
+        con = full()
+        self.assertNotIn("diary_ask", kinds(pend(con, msk("2026-12-13 19:10"))))
+
+    def test_streak_and_tired_rule(self):
+        con = full()
+        for d in ("2026-12-10", "2026-12-11", "2026-12-12"):
+            con.execute("INSERT INTO streak VALUES (?, 'done', 0)", (d,))
+        con.execute("INSERT INTO food_plan VALUES (1, '2026-12-01', 78, 70, NULL, 3, 0)")
+        con.execute("INSERT INTO food_rules (if_text, then_text, sort) VALUES ('устал', 'хлебцы вместо хлеба', 1)")
+        with mock.patch.object(notify.food, "risk", lambda *a, **k: {"level": "mid", "reasons": []}):
+            rows = self.ask(con, "2026-12-13 19:10")
+        self.assertEqual(rows[0][2], "Как прошёл вечер? Пара ответов для сна. "
+                                     "Серия 3 дня. На вечер: хлебцы вместо хлеба")
+
+    def test_low_risk_no_rule(self):
+        con = full()
+        con.execute("INSERT INTO food_plan VALUES (1, '2026-12-01', 78, 70, NULL, 3, 0)")
+        con.execute("INSERT INTO food_rules (if_text, then_text, sort) VALUES ('устал', 'хлебцы', 1)")
+        with mock.patch.object(notify.food, "risk", lambda *a, **k: {"level": "low", "reasons": []}):
+            rows = self.ask(con, "2026-12-13 19:10")
+        self.assertEqual(rows[0][2], "Как прошёл вечер? Пара ответов для сна")
+
+
 class StepsTest(unittest.TestCase):
     """В 17:00 МСК — сколько шагов прошёл (раз в день, окно до 18:00)."""
 
@@ -152,9 +344,20 @@ class StepsTest(unittest.TestCase):
         self.assertEqual(pend(con, msk("2026-12-08 17:00")),
                          [{"kind": "steps", "key": "2026-12-08",
                            "text": "[oura] шаги к 17:00: 3650 (данные на 16:45), активность: "
-                                   "лёгкая 87 мин, средняя 28 мин, высокая 1 мин"}])
+                                   "лёгкая 87 мин, средняя 28 мин, высокая 1 мин, "
+                                   "баллы сегодня 30, за неделю 30 из 600"}])
         self.assertEqual(kinds(pend(con, msk("2026-12-08 17:59"))), ["steps"])
         self.assertEqual(kinds(pend(con, msk("2026-12-08 18:00"))), [])
+
+    def test_steps_text_has_points(self):
+        """Баллы дня и недели в сообщении 17:00: средняя + 2·высокая, неделя с понедельника."""
+        con = self.act()                                    # 08.12: 28 + 2·1 = 30
+        con.execute("INSERT INTO activity_daily (day, steps, low_min, medium_min, high_min, ts)"
+                    " VALUES ('2026-12-07', 4000, 50, 40, 5, ?)", (msk("2026-12-07 16:00"),))
+        self.assertEqual(pend(con, msk("2026-12-08 17:00"))[0]["text"],
+                         "[oura] шаги к 17:00: 3650 (данные на 16:45), активность: "
+                         "лёгкая 87 мин, средняя 28 мин, высокая 1 мин, "
+                         "баллы сегодня 30, за неделю 80 из 600")
 
     def test_steps_ring_k_label(self):
         """Автокалибровка 08.12: k кольца ≠ 1,0 — подпись «(кольцо ×1,6)» после числа."""
@@ -164,7 +367,8 @@ class StepsTest(unittest.TestCase):
                 con.execute("UPDATE activity_daily SET steps_k=? WHERE day='2026-12-08'", (k,))
                 self.assertEqual(pend(con, msk("2026-12-08 17:00"))[0]["text"],
                                  f"[oura] шаги к 17:00: 3650{label} (данные на 16:45), активность: "
-                                 "лёгкая 87 мин, средняя 28 мин, высокая 1 мин")
+                                 "лёгкая 87 мин, средняя 28 мин, высокая 1 мин, "
+                                 "баллы сегодня 30, за неделю 30 из 600")
 
     def test_steps_once(self):
         con = self.act()
@@ -376,6 +580,33 @@ class BreakTest(unittest.TestCase):
         self.assertEqual(kinds(self.go(con, episodes=[ep(a, a + 900)])), ["stress"])
 
 
+class TgNotifyTest(unittest.TestCase):
+    """tg_notify=0: Telegram молчит, кроме служебных карточек и разбора дневника."""
+
+    def off(self, con):
+        from ru.schema import ensure_ru_schema
+        ensure_ru_schema(con)
+        con.execute("INSERT OR REPLACE INTO activity_settings (id, week_goal, tg_notify, updated_unix)"
+                    " VALUES (1, 600, 0, 0)")
+        return con
+
+    def test_hints_and_night_off_cards_and_diary_stay(self):
+        self.assertEqual(kinds(pend(self.off(full()), msk("2026-12-08 07:00"))), [])
+        a = msk("2026-12-08 14:00")
+        self.assertEqual(kinds(pend(self.off(derived()), a, [ep(a - 900, a)])), [])
+        con = self.off(full())
+        con.execute("INSERT INTO activity_daily (day, steps, low_min, medium_min, high_min, ts)"
+                    " VALUES ('2026-12-08', 3650, 87, 28, 1, ?)", (msk("2026-12-08 16:45"),))
+        self.assertEqual(kinds(pend(con, msk("2026-12-08 17:00"))), [])
+        self.assertEqual(kinds(pend(self.off(derived()), msk("2026-12-08 09:05"))), ["card_day"])
+        self.assertEqual(kinds(pend(self.off(derived()), msk("2026-12-12 10:05"))), ["card_week"])
+        self.assertEqual(kinds(pend(self.off(derived()), msk("2026-12-12 11:20"))), ["week_review"])
+        con = self.off(full())
+        con.execute("INSERT INTO factors VALUES ('2026-12-08', 'note', 'соседи', 'app', ?)",
+                    (msk("2026-12-08 21:30"),))
+        self.assertEqual(kinds(pend(con, msk("2026-12-08 21:40"))), ["diary_note"])
+
+
 class CliTest(unittest.TestCase):
     def test_cli_pending_and_sent(self):
         import io
@@ -421,9 +652,17 @@ class EnglishTest(EnvMixin, unittest.TestCase):
             con = derived([("2026-12-08", utc("2026-12-08 06:30"))])
             self.assertEqual(pend(con, utc("2026-12-08 07:00")),
                              [{"kind": "night", "key": "2026-12-08", "text": "[oura] night Dec 08 ready"}])
+            con = derived([("2026-12-08", utc("2026-12-08 06:30"), utc("2026-12-08 06:31"))])
+            self.assertEqual(pend(con, utc("2026-12-08 12:00"))[0]["text"],
+                             "[oura] night Dec 08 ready (incomplete data)")
+            notify.mark_sent(con, "night", "2026-12-08", utc("2026-12-08 12:00"))
+            con.execute("UPDATE sleep_scores SET end_unix=?, ring_data_unix=?",
+                        (utc("2026-12-08 09:10"), utc("2026-12-08 12:00")))
+            self.assertEqual(pend(con, utc("2026-12-08 12:05"))[0]["text"],
+                             "[oura] night Dec 08 update: woke up at 09:10")
             con = full()
             con.execute("INSERT INTO activity_daily (day, steps, low_min, medium_min, high_min, ts, steps_k)"
                         " VALUES (?,?,?,?,?,?,?)", ("2026-12-08", 3650, 87, 28, 1, utc("2026-12-08 16:45"), 1.6))
             self.assertEqual(pend(con, utc("2026-12-08 17:00"))[0]["text"],
                              "[oura] steps by 17:00: 3650 (ring ×1.6) (data as of 16:45), activity: "
-                             "low 87 min, medium 28 min, high 1 min")
+                             "low 87 min, medium 28 min, high 1 min, points today 30, 30 of 600 this week")

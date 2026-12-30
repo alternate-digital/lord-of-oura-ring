@@ -136,6 +136,16 @@ class FloatersTest {
         assertTrue(sp.first().second > 500f)
     }
 
+    // в меню 12 строк — пузырь настроек берёт растянутое пятно
+    @Test fun veilUsesStretchedSpot() {
+        val f = Floaters(FloatCards.HOMES); f.resize(1080f, 2400f)
+        val base = f.spot()
+        f.veil = true
+        val big = f.spot()
+        assertTrue(big[3] > base[3] * 1.2f && big[2] >= base[2])
+        assertTrue(big[1] - big[3] > 0f && big[1] + big[3] < 2400f)
+    }
+
     // содержимое не влезает — раскрытый пузырь растягивается (stretch), остальные остаются на экране
     @Test fun stretchedSpotIsBiggerAndOthersStayOnScreen() {
         val f = Floaters(FloatCards.HOMES); f.resize(1080f, 2400f)

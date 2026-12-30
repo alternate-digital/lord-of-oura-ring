@@ -2,11 +2,15 @@
 
 Токен — заголовок X-Oura-Token, как в /ingest/events (OURA_PHONE_TOKEN / OURA_PC_TOKEN).
 Интервалы экрана хранятся слитыми: пересекающиеся и соприкасающиеся объединяются.
+Неверный интервал экрана или шагов отбрасывается (поле `skipped`), остальное пакета
+принимается: 11.12 интервал экрана короче секунды (end == start) сутки отклонял
+весь пакет телефона с 422 (экран, шаги, заряд не доходили).
 """
+import logging
 import hmac
 import os
 import sqlite3
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field, model_validator
@@ -16,6 +20,7 @@ from ru.schema import ensure_ru_schema
 MAX_INTERVAL_S = 24 * 3600
 
 router = APIRouter()
+log = logging.getLogger("uvicorn.error")
 
 
 class ScreenInterval(BaseModel):
@@ -50,8 +55,8 @@ class StepInterval(BaseModel):
 
 
 class PhonePayload(BaseModel):
-    screen: List[ScreenInterval] = Field(default_factory=list, max_length=5000)
-    steps: List[StepInterval] = Field(default_factory=list, max_length=5000)
+    screen: List[Any] = Field(default_factory=list, max_length=5000)
+    steps: List[Any] = Field(default_factory=list, max_length=5000)
     ring_battery_pct: Optional[int] = Field(default=None, ge=0, le=100)
     captured_unix: int
 
@@ -99,18 +104,34 @@ async def _payload(request: Request) -> PhonePayload:
         raise HTTPException(422, "body is not JSON")
 
 
+def _valid(model, items) -> tuple:
+    """(годные интервалы, сколько отброшено); причина отброса — в журнал, без значений."""
+    from pydantic import ValidationError
+    ok, bad = [], 0
+    for it in items:
+        try:
+            ok.append(model.model_validate(it))
+        except ValidationError as e:
+            bad += 1
+            log.warning("ingest/phone: %s отброшен: %s", model.__name__,
+                        "; ".join(err["msg"] for err in e.errors(include_url=False, include_input=False)))
+    return ok, bad
+
+
 @router.post("/ingest/phone")
 async def ingest_phone(request: Request):
     check_token(request)
     p = await _payload(request)
+    screen, bad_screen = _valid(ScreenInterval, p.screen)
+    steps, bad_steps = _valid(StepInterval, p.steps)
     con = sqlite3.connect(derived_path(), timeout=15)
     try:
         con.execute("PRAGMA busy_timeout=15000")
         ensure_ru_schema(con)
         added = sum(add_screen_interval(con, iv.start_unix, iv.end_unix)
-                    for iv in sorted(p.screen, key=lambda i: i.start_unix))
+                    for iv in sorted(screen, key=lambda i: i.start_unix))
         steps_added = 0
-        for iv in p.steps:
+        for iv in steps:
             steps_added += con.execute("INSERT OR IGNORE INTO phone_steps VALUES (?, ?, ?)",
                                        (iv.start_unix, iv.end_unix, iv.steps)).rowcount
         battery = p.ring_battery_pct is not None
@@ -120,4 +141,5 @@ async def ingest_phone(request: Request):
         con.commit()
     finally:
         con.close()
-    return {"screen_added": added, "steps_added": steps_added, "battery": battery}
+    return {"screen_added": added, "steps_added": steps_added, "battery": battery,
+            "skipped": bad_screen + bad_steps}

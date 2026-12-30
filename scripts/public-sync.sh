@@ -13,6 +13,7 @@
 # leak-check of the whole history -> branch update. Prints the commit hash.
 #
 # Environment: OURA_PY (python with the server deps, default python3),
+# OURA_TALK_PY (python with torch for the talk tests, default OURA_PY),
 # ANDROID_HOME, ANDROID_NDK, JAVA_HOME; OURA_PUBLIC_KEEP=1 keeps the work dir;
 # OURA_PUBLIC_SKIP_APK=1 skips the APK build (tests still run);
 # OURA_PUBLIC_TITLE replaces the commit title (default "Release vVERSION").
@@ -71,13 +72,12 @@ git -C "$REPO" --work-tree="$T" add -A -f .
 TREE=$(git -C "$REPO" write-tree)
 unset GIT_INDEX_FILE
 
-step "server tests"
-(cd "$T/serveur" && "$PY" -m unittest discover -s tests) >"$W/server.log" 2>&1 \
-  || { tail -30 "$W/server.log" >&2; echo "public-sync: server tests failed" >&2; exit 1; }
-tail -3 "$W/server.log" >&2
+step "server tests (in the background, next to the phone tests)"
+(cd "$T/serveur" && "$PY" -m unittest discover -s tests) >"$W/server.log" 2>&1 &
+SERVER_PID=$!
 
 step "talk tests"
-(cd "$T/talk" && "$PY" -m unittest discover -s tests) >"$W/talk.log" 2>&1 \
+(cd "$T/talk" && "${OURA_TALK_PY:-$PY}" -W ignore -m unittest discover -s tests) >"$W/talk.log" 2>&1 \
   || { tail -30 "$W/talk.log" >&2; echo "public-sync: talk tests failed" >&2; exit 1; }
 tail -3 "$W/talk.log" >&2
 
@@ -85,6 +85,10 @@ step "phone unit tests"
 [ ! -e "$T/phone/scanner/secrets.properties" ] || { echo "public-sync: secrets.properties in tree" >&2; exit 1; }
 (cd "$T/phone/scanner" && ./gradlew --no-daemon -q testDebugUnitTest) >"$W/phone.log" 2>&1 \
   || { tail -30 "$W/phone.log" >&2; echo "public-sync: phone tests failed" >&2; exit 1; }
+
+wait "$SERVER_PID" \
+  || { tail -30 "$W/server.log" >&2; echo "public-sync: server tests failed" >&2; exit 1; }
+grep -E '^(Ran|OK)' "$W/server.log" >&2
 
 if [ "${OURA_PUBLIC_SKIP_APK:-0}" != 1 ]; then
   step "clean APK build"
@@ -104,7 +108,7 @@ else
   PARENT=$(git -C "$REPO" rev-parse "$UPSTREAM^{commit}"); OLD=0000000000000000000000000000000000000000
 fi
 TITLE=${OURA_PUBLIC_TITLE:-Release v$VER}
-MSG=$(printf '%s\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n' "$TITLE")
+MSG=$(printf '%s\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\n' "$TITLE")
 C=$(GIT_AUTHOR_NAME="$NAME" GIT_AUTHOR_EMAIL="$MAIL" \
     GIT_COMMITTER_NAME="$NAME" GIT_COMMITTER_EMAIL="$MAIL" \
     git -C "$REPO" commit-tree "$TREE" -p "$PARENT" -m "$MSG")

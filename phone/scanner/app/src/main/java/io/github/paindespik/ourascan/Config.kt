@@ -19,6 +19,7 @@ object Config {
     const val RECOVERY_PATH = "/ingest/recovery/"
     /** POST: вечерний дневник {day, factors, note} (0.10-diary). */
     const val DIARY_PATH = "/ingest/diary"
+    const val DICTATE_PATH = "/ingest/dictate"
 
     /** Серийник кольца для дедупликации на сервере; необязателен (по умолчанию пусто). */
     val RING_SERIAL: String = BuildConfig.RING_SERIAL

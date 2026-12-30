@@ -19,7 +19,7 @@ class TodayTest {
                "wakes": [{"start": "00:37", "end": "00:42", "min": 5.5}],
                "awakenings": 6, "stages": {"deep": 5, "rem": 78, "light": 244, "awake": 71},
                "hypnogram": {"start": 1796676096, "epoch_s": 30, "stages": "WWLLDDRRX"}},
-     "vitals": {"hr_min": 61.0, "norm_hr_min": 61.0, "hrv": 30.5, "norm_hrv": 27.0, "temp_dev": -0.12},
+     "vitals": {"hr_min": 61.0, "norm_hr_min": 61.0, "hrv": 23.5, "norm_hrv": 27.0, "temp_dev": -0.12},
      "plan": {"level": 2, "nap": true, "reason": "недосып 96 мин",
               "steps": ["сон до 20 мин до 15:00", "нидра 16:00–18:00"]},
      "stress": {"status": "ok", "t0": 1796700000, "t1": 1796703000,
@@ -64,7 +64,7 @@ class TodayTest {
         assertEquals(1796676096L, s.hypStart)
         assertEquals(30, s.epochS)
         assertEquals("WWLLDDRRX", s.hypStages)
-        assertEquals(30.5, t.vitals!!.hrv!!, 1e-9)
+        assertEquals(23.5, t.vitals!!.hrv!!, 1e-9)
         assertEquals(-0.12, t.vitals!!.tempDev!!, 1e-9)
         assertEquals(2, t.plan!!.steps.size)
         assertTrue(t.plan!!.nap)
@@ -90,6 +90,44 @@ class TodayTest {
             "b6cbb45e26f982d6253c06beba1633b1fa8ea1a86f4f93cf0c95c1555c85c310")), t.recovery)
     }
 
+    @Test fun parsesActivityWeek() {
+        val t = TodayParser.parse("""{"generated": 1, "day": "d", "activity": {
+            "steps": 4200, "points": 63, "hr_bonus": 3,
+            "week": {"start": "2026-12-07", "goal": 600, "points": 312, "days": [20, 80, 5, 0, 0, null, null],
+                     "share": 0.428, "status": "on_track", "gap": 0.0},
+            "segments": [{"start": 1796700000, "end": 1796701200, "min": 20, "met": 4.5,
+                          "hr": 102, "hr_max": 118, "points": 25, "label": "workout"},
+                         {"start": 1796702000, "end": 1796703200, "min": 20, "met": 3.2,
+                          "hr": null, "hr_max": null, "points": 20, "label": null}]}}""")!!
+        val a = t.activity!!
+        assertEquals(63, a.points)
+        assertEquals(3, a.hrBonus)
+        assertEquals(ActWeek("2026-12-07", 600, 312, listOf(20, 80, 5, 0, 0, null, null),
+            0.428, "on_track", 0.0), a.week)
+        assertEquals(2, a.segments.size)
+        assertEquals(ActSegment(1796700000L, 1796701200L, 20, 4.5, 102, 118, 25, "workout"), a.segments[0])
+        assertNull(a.segments[1].label)
+        assertEquals(20, a.segments[1].points)
+    }
+
+    @Test fun oldServerWithoutWeekGivesNull() {
+        val t = TodayParser.parse("""{"generated": 1, "day": "d", "activity": {"steps": 100, "low_min": 5,
+            "medium_min": 0, "high_min": 0, "active_kcal": 1, "total_kcal": 2}}""")!!
+        val a = t.activity!!
+        assertNull(a.week)
+        assertNull(a.points)
+        assertNull(a.hrBonus)
+        assertTrue(a.segments.isEmpty())
+        assertEquals(100, a.steps)
+    }
+
+    @Test fun unknownStatusGivesNull() {
+        val t = TodayParser.parse("""{"generated": 1, "day": "d", "activity": {
+            "week": {"start": "2026-12-07", "goal": 600, "points": 312, "days": [1, 2, 3, 4, 5, 6, 7],
+                     "share": 0.5, "status": "sleepy", "gap": 0.1}}}""")!!
+        assertNull(t.activity!!.week)
+    }
+
     @Test fun recoveryMissingOrBroken() {
         assertTrue(TodayParser.parse("""{"generated": 1, "day": "d"}""")!!.recovery.isEmpty())
         assertTrue(TodayParser.parse("""{"generated": 1, "day": "d", "recovery": {}}""")!!.recovery.isEmpty())
@@ -102,6 +140,91 @@ class TodayTest {
             {"id": "c", "duration_s": 1, "size": 5, "sha256": "$sha"},
             {"id": "ok", "title": "T", "duration_s": null, "size": 5, "sha256": "$sha"}]}""")!!
         assertEquals(listOf(Track("ok", "T", "", 0.0, 5L, sha)), t.recovery)
+    }
+
+    @Test fun parseFoodNullWhenMissing() {
+        assertNull(TodayParser.parse("""{"generated": 1, "day": "d"}""")!!.food)
+    }
+
+    @Test fun parseFoodNull() {
+        assertNull(TodayParser.parse("""{"generated": 1, "day": "d", "food": null}""")!!.food)
+    }
+
+    @Test fun parseFoodFull() {
+        val t = TodayParser.parse("""{"generated": 1, "day": "2026-12-10", "food": {
+            "weight": {"avg": 77.9, "last": 77.8, "last_day": "2026-12-10", "sparse": false,
+                       "line": 78.1, "zone": "green", "d": -0.2},
+            "plan": {"goal_kg": 69, "goal_day": "2027-04-30"},
+            "treats": {"week": 3, "used": 1, "left": 2},
+            "marks_today": [{"id": 5, "kind": "guests",
+                             "what": {"at": "19:00", "plan": "2 кружки", "limit": 2}, "at": 1796900000}],
+            "guests_today": "19:00",
+            "guests": {"at": "19:00", "plan": "2 кружки", "limit": 2, "count": 1},
+            "rules": [{"id": 1, "if": "гости", "then": "число заранее", "active": true}],
+            "risk": {"level": "high", "reasons": ["недосып", "стресс днём"]},
+            "late_meal": {"show": true, "sig": false},
+            "streak": {"current": 5, "best": 7, "freezes_left": 1, "today_done": true,
+                       "frozen": ["2026-12-04"]}}}""")!!
+        val f = t.food!!
+        assertEquals("green", f.weight!!.zone)
+        assertEquals(77.9, f.weight!!.avg!!, 1e-9)
+        assertEquals(-0.2, f.weight!!.d!!, 1e-9)
+        assertFalse(f.weight!!.sparse!!)
+        assertEquals(69.0, f.goalKg!!, 1e-9)
+        assertEquals("2027-04-30", f.goalDay)
+        assertEquals(Treats(3, 1, 2), f.treats)
+        assertEquals("19:00", f.guestsToday)
+        assertEquals(Guests("19:00", "2 кружки", 2, 1), f.guests)
+        assertEquals("high", f.risk!!.level)
+        assertEquals(listOf("недосып", "стресс днём"), f.risk!!.reasons)
+        assertEquals(1, f.rules.size)
+        assertEquals("гости", f.rules[0].ifText)
+        assertEquals("число заранее", f.rules[0].thenText)
+        assertTrue(f.rules[0].active)
+        assertTrue(f.lateMealShow)
+        assertEquals(false, f.lateMealSig)
+        assertEquals(5, f.streak!!.current)
+        assertEquals(7, f.streak!!.best)
+        assertEquals(1, f.streak!!.freezesLeft)
+        assertTrue(f.streak!!.todayDone)
+        assertEquals(listOf("2026-12-04"), f.streak!!.frozen)
+    }
+
+    // T5: блок body — средние и дельты жира и сухой массы
+    @Test fun parseFoodBody() {
+        val t = TodayParser.parse("""{"generated": 1, "day": "2026-12-10", "food": {
+            "body": {"fat_pct": {"avg": 24.2, "n": 4, "prev_avg": 24.6, "prev_n": 4, "delta": -0.4},
+                     "lean_kg": {"avg": 58.8, "n": 4, "prev_avg": 58.7, "prev_n": 4, "delta": 0.1},
+                     "fat_kg": {"avg": 23.0, "n": 4, "prev_avg": 23.3, "prev_n": 4, "delta": -0.3},
+                     "sparse": false, "muscle_warning": true, "warning_text": "w"}}}""")!!
+        val b = t.food!!.body!!
+        assertEquals(24.2, b.fatPct!!, 1e-9)
+        assertEquals(-0.4, b.fatDelta!!, 1e-9)
+        assertEquals(58.8, b.leanKg!!, 1e-9)
+        assertEquals(0.1, b.leanDelta!!, 1e-9)
+        assertFalse(b.sparse)
+        assertTrue(b.muscleWarning)
+    }
+
+    @Test fun parseFoodBodyMissingOrNull() {
+        assertNull(TodayParser.parse("""{"generated": 1, "day": "d",
+            "food": {"weight": {"avg": 77.9}}}""")!!.food!!.body)
+        assertNull(TodayParser.parse("""{"generated": 1, "day": "d",
+            "food": {"body": null}}""")!!.food!!.body)
+        val b = TodayParser.parse("""{"generated": 1, "day": "d", "food": {"body": {
+            "fat_pct": {"avg": null, "n": 0, "prev_avg": null, "prev_n": 0, "delta": null},
+            "lean_kg": {"avg": null, "n": 0, "prev_avg": null, "prev_n": 0, "delta": null},
+            "sparse": true, "muscle_warning": false}}}""")!!.food!!.body!!
+        assertNull(b.fatPct)
+        assertNull(b.leanKg)
+        assertTrue(b.sparse)
+        assertFalse(b.muscleWarning)
+    }
+
+    @Test fun voiceFoodKind() {
+        val t = TodayParser.parse("""{"generated": 1, "day": "d", "voice": [
+            {"id": 4, "kind": "food", "day": "d", "created": 7, "duration_s": 90}]}""")!!
+        assertEquals(listOf(Voice(4L, "food", "d", 7L, 90.0)), t.voice)
     }
 
     @Test fun voiceMissingOrBroken() {

@@ -36,6 +36,22 @@ data class Stress(
     val status: String, val t0: Long, val t1: Long, val windows: List<StressWindow>,
     val stressMin: Int?, val recoveryMin: Int?, val noneMin: Int?, val moveMin: Int?, val hrvShare: Double?,
     val hr: List<HrPoint> = emptyList(), val hrLast: HrPoint? = null,
+    /** День стресса ГГГГ-ММ-ДД (подъём → начало следующей ночи). */
+    val day: String = "",
+)
+
+/** Неделя активности: status — on_track|done|behind|idle2, gap 0…1 — отставание от графика. */
+data class ActWeek(
+    val start: String, val goal: Int, val points: Int, val days: List<Int?>,
+    val share: Double, val status: String, val gap: Double,
+) {
+    companion object { val STATUSES = setOf("on_track", "done", "behind", "idle2") }
+}
+
+/** Отрезок нагрузки ≥ 15 мин; label null — метки нет, приложение спрашивает «что это было?». */
+data class ActSegment(
+    val start: Long, val end: Long, val min: Int, val met: Double?, val hr: Int?, val hrMax: Int?,
+    val points: Int, val label: String?,
 )
 
 data class Activity(
@@ -43,14 +59,58 @@ data class Activity(
     val activeKcal: Int?, val totalKcal: Int?,
     /** Множитель шагов кольца (автокалибровка по телефону); null — сервер старый. */
     val stepsK: Double? = null,
+    /** Баллы дня и пульсовая добавка; null — сервер до задачи «активность». */
+    val points: Int? = null, val hrBonus: Int? = null,
+    /** Неделя с целью; null — сервер старый или неизвестный статус. */
+    val week: ActWeek? = null,
+    val segments: List<ActSegment> = emptyList(),
 )
 
 data class WeekNight(val night: String, val totalMin: Int?, val sleepScore: Int?, val source: String?)
 
-/** Голосовой комментарий ассистента: kind night|steps|week, created — unix-секунды, durationS — секунды (0 — неизвестно). */
+/** Голосовой комментарий ассистента: kind night|steps|week|food, created — unix-секунды, durationS — секунды (0 — неизвестно). */
 data class Voice(val id: Long, val kind: String, val day: String, val created: Long, val durationS: Double) {
-    companion object { val KINDS = setOf("night", "steps", "week") }
+    companion object { val KINDS = setOf("night", "steps", "week", "food") }
 }
+
+/** Вес и линия к цели (блок food.weight): avg — средняя 7 дней, sparse — меньше 3 замеров; line, zone, d — без плана null. */
+data class Weight(
+    val avg: Double?, val last: Double?, val lastDay: String?, val sparse: Boolean?,
+    val line: Double?, val zone: String?, val d: Double?,
+)
+
+/** Состав тела (блок food.body): средние за неделю и дельта к прошлой; sparse — меньше 3 замеров. */
+data class Body(
+    val fatPct: Double?, val fatDelta: Double?, val leanKg: Double?, val leanDelta: Double?,
+    val sparse: Boolean, val muscleWarning: Boolean,
+)
+
+/** Запас удовольствий на неделю пн–вс: left = week − used, но не меньше 0. */
+data class Treats(val week: Int, val used: Int, val left: Int)
+
+/** Отметка «гости»: at — ЧЧ:ММ или null («не знаю»); limit — план на вечер; count — «+1» после отметки. */
+data class Guests(val at: String?, val plan: String?, val limit: Int?, val count: Int)
+
+/** Риск трудного дня: level low|mid|high, reasons — по-русски, от сервера. */
+data class Risk(val level: String, val reasons: List<String>)
+
+/** Своё правило «если…, то…»: ifText может быть пустым, thenText — нет. */
+data class Rule(val id: Long, val ifText: String, val thenText: String, val active: Boolean)
+
+/** Серия по вечернему дневнику: заморозки уже учтены в current, frozen — дни, закрытые заморозкой. */
+data class Streak(
+    val current: Int, val best: Int, val freezesLeft: Int, val todayDone: Boolean, val frozen: List<String>,
+)
+
+/** Блок food в /ingest/today: null — плана нет, раздел выключен (сборка открытая). */
+data class Food(
+    val weight: Weight?, val goalKg: Double?, val goalDay: String?, val treats: Treats?,
+    /** "ЧЧ:ММ" отметки «гости»; "" — гости без времени; null — записи нет. */
+    val guestsToday: String?, val guests: Guests?, val rules: List<Rule>, val risk: Risk?,
+    val lateMealShow: Boolean, val lateMealSig: Boolean?, val streak: Streak?,
+    /** Жир и сухая масса; null — замеров нет или сервер старее блока. */
+    val body: Body?,
+)
 
 /** Трек вкладки «Восстановление»: файл на сервере GET /ingest/recovery/{id}; size — байты, sha256 — hex. */
 data class Track(val id: String, val title: String, val subtitle: String, val durationS: Double, val size: Long, val sha256: String) {
@@ -67,6 +127,9 @@ data class Today(
     val voice: List<Voice> = emptyList(),
     val recovery: List<Track> = emptyList(),
     val diary: DiaryInfo? = null,
+    val food: Food? = null,
+    /** Вчерашний стресс: сервер шлёт его, пока сегодня мало данных (утро). */
+    val stressPrev: Stress? = null,
 ) {
     companion object {
         const val FETCH_EVERY_MS = 30 * 60_000L
@@ -97,9 +160,13 @@ object TodayParser {
                 Plan(int(it["level"]), it["nap"] == true, str(it["reason"]), strs(it["steps"]))
             },
             stress = (root["stress"] as? Map<*, *>)?.let(::stress),
+            stressPrev = (root["stress_prev"] as? Map<*, *>)?.let(::stress),
             activity = (root["activity"] as? Map<*, *>)?.let {
                 Activity(int(it["steps"]), int(it["low_min"]), int(it["medium_min"]), int(it["high_min"]),
-                    int(it["active_kcal"]), int(it["total_kcal"]), dbl(it["steps_k"]))
+                    int(it["active_kcal"]), int(it["total_kcal"]), dbl(it["steps_k"]),
+                    int(it["points"]), int(it["hr_bonus"]),
+                    (it["week"] as? Map<*, *>)?.let(::actWeek),
+                    ((it["segments"] as? List<*>) ?: emptyList<Any?>()).mapNotNull(::actSegment))
             },
             battery = int(root["battery"]),
             week = ((week?.get("nights") as? List<*>) ?: emptyList<Any?>()).mapNotNull { n ->
@@ -110,7 +177,83 @@ object TodayParser {
             voice = ((root["voice"] as? List<*>) ?: emptyList<Any?>()).mapNotNull(::voice),
             recovery = ((root["recovery"] as? List<*>) ?: emptyList<Any?>()).mapNotNull(::track),
             diary = (root["diary"] as? Map<*, *>)?.let(::diary),
+            food = (root["food"] as? Map<*, *>)?.let(::food),
         )
+    }
+
+    /** Блок food; неверное поле — null у поля, блок остаётся. */
+    private fun food(m: Map<*, *>): Food {
+        val w = m["weight"] as? Map<*, *>
+        val plan = m["plan"] as? Map<*, *>
+        val late = m["late_meal"] as? Map<*, *>
+        return Food(
+            weight = w?.let {
+                Weight(dbl(it["avg"]), dbl(it["last"]), str(it["last_day"]), it["sparse"] as? Boolean,
+                    dbl(it["line"]), str(it["zone"]), dbl(it["d"]))
+            },
+            goalKg = dbl(plan?.get("goal_kg")),
+            goalDay = str(plan?.get("goal_day")),
+            treats = treats(m["treats"] as? Map<*, *>),
+            guestsToday = when (val g = m["guests_today"]) {
+                is String -> g
+                true -> ""
+                else -> null
+            },
+            guests = (m["guests"] as? Map<*, *>)?.let {
+                Guests(str(it["at"]), str(it["plan"]), int(it["limit"]), int(it["count"]) ?: 0)
+            },
+            rules = ((m["rules"] as? List<*>) ?: emptyList<Any?>()).mapNotNull(::rule),
+            risk = (m["risk"] as? Map<*, *>)?.let {
+                str(it["level"])?.let { level -> Risk(level, strs(it["reasons"])) }
+            },
+            lateMealShow = late?.get("show") == true,
+            lateMealSig = late?.get("sig") as? Boolean,
+            streak = (m["streak"] as? Map<*, *>)?.let {
+                int(it["current"])?.let { cur ->
+                    Streak(cur, int(it["best"]) ?: 0, int(it["freezes_left"]) ?: 0,
+                        it["today_done"] == true, strs(it["frozen"]))
+                }
+            },
+            body = (m["body"] as? Map<*, *>)?.let(::body),
+        )
+    }
+
+    /** Блок body; окно без замеров — null у поля. */
+    private fun body(m: Map<*, *>): Body {
+        fun win(key: String, field: String) = (m[key] as? Map<*, *>)?.let { dbl(it[field]) }
+        return Body(win("fat_pct", "avg"), win("fat_pct", "delta"),
+            win("lean_kg", "avg"), win("lean_kg", "delta"),
+            m["sparse"] == true, m["muscle_warning"] == true)
+    }
+
+    /** Запас недели; без всех трёх чисел — null (сервер старее поля). */
+    private fun treats(m: Map<*, *>?): Treats? {
+        if (m == null) return null
+        return Treats(int(m["week"]) ?: return null, int(m["used"]) ?: return null,
+            int(m["left"]) ?: return null)
+    }
+
+    /** Элемент rules; без id или then — пропуск, пустой if допустим. */
+    private fun rule(v: Any?): Rule? {
+        val m = v as? Map<*, *> ?: return null
+        return Rule(num(m["id"])?.toLong() ?: return null, str(m["if"]) ?: "",
+            str(m["then"]) ?: return null, m["active"] != false)
+    }
+
+    /** Неделя активности; неизвестный статус (сервер новее) — null, чтобы приложение не рисовало чужое. */
+    private fun actWeek(m: Map<*, *>): ActWeek? {
+        val status = str(m["status"])?.takeIf { it in ActWeek.STATUSES } ?: return null
+        return ActWeek(str(m["start"]) ?: return null, int(m["goal"]) ?: return null,
+            int(m["points"]) ?: return null, (m["days"] as? List<*>)?.map(::int) ?: emptyList(),
+            dbl(m["share"]) ?: return null, status, dbl(m["gap"]) ?: return null)
+    }
+
+    /** Элемент segments; без начала/конца/минут/баллов — пропуск, остальное необязательно. */
+    private fun actSegment(v: Any?): ActSegment? {
+        val m = v as? Map<*, *> ?: return null
+        return ActSegment(num(m["start"])?.toLong() ?: return null, num(m["end"])?.toLong() ?: return null,
+            int(m["min"]) ?: return null, dbl(m["met"]), int(m["hr"]), int(m["hr_max"]),
+            int(m["points"]) ?: return null, str(m["label"]))
     }
 
     /** Блок diary; без day — null, нестроковые значения факторов — пропуск. */
@@ -159,6 +302,10 @@ object TodayParser {
             num(hyp["start"])?.toLong(), int(hyp["epoch_s"]) ?: 30, str(hyp["stages"]) ?: "")
     }
 
+    /** Ответ GET /ingest/stress?day= — один день стресса; не JSON-объект — null. */
+    fun stressOf(json: String): Stress? =
+        (runCatching { MiniJson.parse(json) }.getOrNull() as? Map<*, *>)?.let(::stress)
+
     private fun stress(m: Map<*, *>): Stress {
         val win = ((m["windows"] as? List<*>) ?: emptyList<Any?>()).mapNotNull { w ->
             val a = w as? List<*> ?: return@mapNotNull null
@@ -177,7 +324,7 @@ object TodayParser {
         }
         return Stress(str(m["status"]) ?: "no_day_data", num(m["t0"])?.toLong() ?: 0L, num(m["t1"])?.toLong() ?: 0L,
             win, int(mins["stress"]), int(mins["recovery"]), int(mins["none"]), int(mins["move"]), dbl(m["hrv_share"]),
-            hr, last)
+            hr, last, str(m["day"]) ?: "")
     }
 
     private fun num(v: Any?): Double? = (v as? Double)?.takeIf { it.isFinite() }

@@ -8,6 +8,9 @@ import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import java.util.Calendar
 
 /**
@@ -296,6 +299,100 @@ class StressView(ctx: Context) : ChartView(ctx, 134) {
     private val hrLine = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = HR_COLOR; style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND }
 
     private companion object { const val HR_COLOR = 0xFFD02AD0.toInt() }
+}
+
+/**
+ * Полоса недели активности: 7 столбцов пн–вс, пунктир — дневная доля цели,
+ * серый столбик — день без данных. Высота, как у графиков вкладки.
+ */
+class ActWeekView(ctx: Context) : View(ctx) {
+    private val dp = ctx.resources.displayMetrics.density
+    private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.GRAY
+        textSize = 11 * ctx.resources.displayMetrics.scaledDensity
+    }
+    private val bar = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val target = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x66888888
+        style = Paint.Style.STROKE
+        strokeWidth = dp
+        pathEffect = android.graphics.DashPathEffect(floatArrayOf(3 * dp, 3 * dp), 0f)
+    }
+    private var week: ActWeek? = null
+
+    fun set(w: ActWeek) { week = w; invalidate() }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), (92 * dp).toInt())
+    }
+
+    override fun onDraw(c: Canvas) {
+        val w = week ?: return
+        val labels = L10n.t("tv.dow").split(",")
+        val perDay = w.goal / 7.0
+        val days = w.days
+        val maxV = maxOf(perDay * 1.5, (days.maxOfOrNull { it ?: 0 } ?: 0) * 1.15, 10.0)
+        val slot = width.toFloat() / 7
+        val top = text.textSize + 4 * dp
+        val bottom = height - text.textSize - 4 * dp
+        val plotH = bottom - top
+        for (i in 0 until 7) {
+            val cx = slot * i + slot / 2
+            val name = labels.getOrNull(i) ?: ""
+            c.drawText(name, cx - text.measureText(name) / 2, height - 2 * dp, text)
+            val v = days.getOrNull(i)
+            if (v == null) {
+                bar.color = 0x33888888
+                c.drawRect(cx - slot * 0.3f, bottom - 4 * dp, cx + slot * 0.3f, bottom, bar)
+                continue
+            }
+            val h = (v / maxV * plotH).toFloat().coerceAtLeast(if (v > 0) 2 * dp else 0f)
+            bar.color = if (v > 0) 0xFF2ECC8F.toInt() else 0x33888888
+            c.drawRect(cx - slot * 0.3f, bottom - h, cx + slot * 0.3f, bottom, bar)
+            if (v > 0) {
+                val s = v.toString()
+                c.drawText(s, cx - text.measureText(s) / 2, bottom - h - 2 * dp, text)
+            }
+        }
+        val y = bottom - (perDay / maxV * plotH).toFloat()
+        c.drawRect(0f, y, width.toFloat(), y, target)
+    }
+}
+
+/**
+ * Отрезки нагрузки на вкладке «Сегодня»: строка с временем, минутами, MET и пульсом.
+ * Без метки — вопрос «что это было?» и четыре кнопки; [onLabel] шлёт метку на сервер.
+ */
+class ActivitySegmentsView(ctx: Context, segments: List<ActSegment>, onLabel: (Long, String) -> Unit) :
+    LinearLayout(ctx) {
+    init {
+        orientation = VERTICAL
+        for (s in segments) {
+            addView(TextView(ctx).apply {
+                text = TodayText.segment(s)
+                textSize = 14f
+                setPadding(0, dp(6), 0, dp(2))
+            })
+            if (s.label != null) continue
+            val row = LinearLayout(ctx).apply { orientation = HORIZONTAL }
+            for (kind in KINDS) {
+                row.addView(Button(ctx).apply {
+                    text = TodayText.actLabel(kind)
+                    isAllCaps = false
+                    textSize = 12f
+                    minHeight = 0
+                    minimumHeight = 0
+                    setPadding(dp(4), 0, dp(4), 0)
+                    setOnClickListener { onLabel(s.start, kind) }
+                }, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            }
+            addView(row)
+        }
+    }
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    companion object { val KINDS = listOf("house", "walk", "workout", "other") }
 }
 
 /** Сон за 7 ночей столбиками (часы) + красная линия нормы; ночь без данных — только подпись дня. */

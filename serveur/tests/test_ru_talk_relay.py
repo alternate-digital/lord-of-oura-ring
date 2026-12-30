@@ -36,7 +36,7 @@ def silence(sec):
     return b"\x00\x00" * int(SR * sec)
 
 
-SPEECH = tone(1.0) + silence(1.0)   # одна фраза: 1 с «речи» и тишина дольше 700 мс
+SPEECH = tone(1.0) + silence(2.7)   # одна фраза: 1 с «речи» и тишина дольше END_MS (2,5 с)
 
 
 def wait_for(cond, timeout=5.0):
@@ -188,6 +188,20 @@ class RelayTest(unittest.TestCase):
             path, rate, body = self.stt.calls[0]
             self.assertEqual((path, rate), ("/recognize", "16000"))
             self.assertEqual(body, silence(0.5))
+
+    def test_pause_inside_phrase_keeps_one_phrase(self):
+        """Фраза кончается после 2,5 с тишины — пауза в 1 с её не режет."""
+        self.assertEqual(talk_relay.END_MS, 2500)
+        d = self.daemon()
+        audio = tone(1.0) + silence(1.0) + tone(1.0) + silence(2.7)
+        with self.client.websocket_connect("/ingest/talk", headers=H) as ws:
+            for i in range(0, len(audio), 640):
+                ws.send_bytes(audio[i:i + 640])
+            self.assertTrue(wait_for(lambda: d.phrases()), d.got)
+            time.sleep(0.3)
+            self.assertEqual(len(self.stt.speech_calls()), 1)
+            body = self.stt.speech_calls()[0][2]
+            self.assertTrue(2.9 * SR * 2 <= len(body) <= 3.1 * SR * 2, len(body))
 
     def test_speech_becomes_phrase(self):
         d = self.daemon()

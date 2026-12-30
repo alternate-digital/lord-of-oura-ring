@@ -74,6 +74,18 @@ object TodayText {
         return out
     }
 
+    /** Пузырь «Сон»: строка на фазу — длительность и доля от времени сна; бодрствование без доли. */
+    fun stageLines(s: Sleep): List<String> {
+        val asleep = listOfNotNull(s.deep, s.rem, s.light).sum()
+        fun share(m: Int) = if (asleep > 0) " · ${(m * 100.0 / asleep).roundToInt()} %" else ""
+        return listOfNotNull(
+            s.deep?.let { L10n.t("t.deep", hm(it)) + share(it) },
+            s.rem?.let { L10n.t("t.rem", hm(it)) + share(it) },
+            s.light?.let { L10n.t("t.light", hm(it)) + share(it) },
+            s.awake?.let { L10n.t("t.awake", hm(it)) },
+        )
+    }
+
     fun vitals(v: Vitals): List<String> {
         fun n(x: Double?) = x?.let { L10n.t("t.norm", it.roundToInt()) } ?: ""
         return listOfNotNull(
@@ -120,6 +132,39 @@ object TodayText {
         return s
     }
 
+    /** «12 баллов сегодня · неделя 340 из 600»; null — сервер без баллов или недели (старый). */
+    fun activityPoints(a: Activity?): String? {
+        val w = a?.week ?: return null
+        val pts = a.points ?: return null
+        return L10n.t("t.act_points", pts, w.points, w.goal)
+    }
+
+    /** Название метки отрезка; неизвестный вид (сервер новее) — null. */
+    fun actLabel(kind: String?): String? = when (kind) {
+        "house" -> L10n.t("act.house")
+        "walk" -> L10n.t("act.walk")
+        "workout" -> L10n.t("act.workout")
+        "other" -> L10n.t("act.other")
+        else -> null
+    }
+
+    /** «17:33–18:46 · 73 мин · MET 4,5 · пульс 96 · дом»; без метки — «что это было?». */
+    fun segment(s: ActSegment, tz: TimeZone = TimeZone.getDefault()): String {
+        val parts = ArrayList<String>()
+        parts += "${clock(s.start, tz)}–${clock(s.end, tz)}"
+        parts += L10n.t("t.seg_min", s.min)
+        s.met?.let { parts += L10n.t("t.seg_met", dec1(it)) }
+        s.hr?.let { parts += L10n.t("t.seg_hr", it) }
+        parts += actLabel(s.label) ?: L10n.t("t.seg_what")
+        return parts.joinToString(" · ")
+    }
+
+    /** 4,5 / 12,0 — один знак после запятой языка, без знака. */
+    private fun dec1(x: Double): String {
+        val r = (x * 10).roundToInt()
+        return "${abs(r) / 10}${L10n.t("num.dec")}${abs(r) % 10}"
+    }
+
     /** « (кольцо ×1,6)» / « (ring ×1.6)» or "", если k нет или округлённое до 0,1 равно 1,0 (как oura_core.ring_k_label). */
     fun ringK(k: Double?): String {
         if (k == null || !k.isFinite()) return ""
@@ -129,12 +174,15 @@ object TodayText {
 
     fun battery(pct: Int?): String? = pct?.let { L10n.t("t.battery", it) + if (it < 30) L10n.t("t.charge") else "" }
 
-    fun updated(atMs: Long, nowMs: Long, tz: TimeZone = TimeZone.getDefault()): String {
-        if (atMs <= 0) return L10n.t("t.never_updated")
+    fun updated(atMs: Long, nowMs: Long, tz: TimeZone = TimeZone.getDefault()): String =
+        stamp(atMs, nowMs, tz)?.let { L10n.t("t.updated", it) } ?: L10n.t("t.never_updated")
+
+    /** Момент atMs: «ЧЧ:ММ» сегодня, «ДД.ММ ЧЧ:ММ» в другой день; atMs ≤ 0 — null. */
+    fun stamp(atMs: Long, nowMs: Long, tz: TimeZone = TimeZone.getDefault()): String? {
+        if (atMs <= 0) return null
         val day = SimpleDateFormat("yyyyMMdd", Locale.ROOT).apply { timeZone = tz }
         val same = day.format(Date(atMs)) == day.format(Date(nowMs))
-        val f = SimpleDateFormat(if (same) "HH:mm" else "dd.MM HH:mm", Locale.ROOT).apply { timeZone = tz }
-        return L10n.t("t.updated", f.format(Date(atMs)))
+        return SimpleDateFormat(if (same) "HH:mm" else "dd.MM HH:mm", Locale.ROOT).apply { timeZone = tz }.format(Date(atMs))
     }
 
     /** unix-секунды → ЧЧ:ММ. */
@@ -147,6 +195,7 @@ object TodayText {
             "night" -> L10n.t("t.v_night")
             "steps" -> L10n.t("t.v_steps")
             "week" -> L10n.t("t.v_week")
+            "food" -> L10n.t("t.v_food")
             else -> L10n.t("t.v_other")
         }
         val sec = v.durationS.roundToInt()

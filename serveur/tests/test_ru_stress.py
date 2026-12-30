@@ -166,6 +166,16 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual((w2["state"], w2["s"], w2["zone"]), ("move", None, None))
         self.assertEqual(r["minutes"]["none"], 5)
 
+    def test_walk_without_hr_is_move(self):
+        # 10.12 17:00–18:10: быстрая ходьба, кольцо пульс не мерило — это движение, а не «нет данных»
+        hr = flat_hr()
+        for m in range(T0, T0 + 600, 60):
+            del hr[m]
+        act = {T0: {"steps": 60, "met": 4.5}, T0 + 300: {"steps": 0, "met": 1.2}}
+        r = timeline(hr, act)
+        self.assertEqual([w["state"] for w in r["windows"][:2]], ["move", "none"])
+        self.assertEqual((r["minutes"]["move"], r["minutes"]["none"]), (5, 5))
+
     def test_sparse_hr_and_light_activity_ok(self):
         # днём кольцо меряет пульс 1–3 мин из 5, шаги дробные и размазаны по минутам (07.12)
         hr = flat_hr()
@@ -217,6 +227,38 @@ class DayStartTest(unittest.TestCase):
         con.execute("CREATE TABLE sleep_scores (night TEXT PRIMARY KEY, end_unix INTEGER, stop_unix INTEGER)")
         con.execute("INSERT INTO sleep_scores VALUES ('2026-12-06', 1796619000, 1796619000)")
         self.assertEqual(stress.day_start(con, "2026-12-07"), 1796619000)
+
+
+class DayEndTest(unittest.TestCase):
+    """Конец дня стресса — начало следующей ночи (вечер после полуночи — тоже этот день)."""
+    def der(self, rows):
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE TABLE sleep_scores (night TEXT PRIMARY KEY, start_unix INTEGER,"
+                    " end_unix INTEGER, stop_unix INTEGER)")
+        con.executemany("INSERT INTO sleep_scores VALUES (?,?,?,?)", rows)
+        return con
+
+    def test_next_night_after_midnight(self):
+        wake = stress._msk_unix("2026-12-11", 9) + 50 * 60
+        bed = stress._msk_unix("2026-12-12", 0) + 51 * 60          # отбой 00:51 МСК 12.12
+        con = self.der([("2026-12-11", wake - 8 * 3600, wake, wake),
+                        ("2026-12-12", bed, bed + 9 * 3600, bed + 9 * 3600)])
+        self.assertEqual(stress.day_start(con, "2026-12-11"), wake)
+        self.assertEqual(stress.day_end(con, "2026-12-11", wake, bed + 86400), bed)
+        self.assertEqual(stress.day_end(con, "2026-12-11", wake, bed - 60), bed - 60)   # сейчас раньше отбоя
+
+    def test_no_next_night(self):
+        t0 = stress._msk_unix("2026-12-11", 9)
+        con = self.der([("2026-12-11", t0 - 8 * 3600, t0, t0)])
+        six = stress._msk_unix("2026-12-12", stress.DAY_START_H)
+        self.assertEqual(stress.day_end(con, "2026-12-11", t0, six + 86400), six)
+        self.assertEqual(stress.day_end(con, "2026-12-11", t0, t0 + 3600), t0 + 3600)
+
+    def test_no_table(self):
+        con = sqlite3.connect(":memory:")
+        t0 = stress._msk_unix("2026-12-11", 6)
+        six = stress._msk_unix("2026-12-12", 6)
+        self.assertEqual(stress.day_end(con, "2026-12-11", t0, six + 10), six)
 
 
 class IbiWindowsTest(unittest.TestCase):

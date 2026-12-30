@@ -10,7 +10,8 @@ const val EV_SCREEN_OFF = 16
  * events — (время, мс; тип события), в порядке времени. Возвращает пары (начало, конец)
  * в секундах unix. Отдаются только закрытые интервалы с концом в (sinceMs, nowMs]:
  * незакрытый (экран ещё горит) ждёт следующего запуска — его конец ещё неизвестен.
- * Повторный ON без OFF не сдвигает начало; OFF без ON пропускается.
+ * Повторный ON без OFF не сдвигает начало; OFF без ON пропускается. Интервал внутри
+ * одной секунды (конец == начало в секундах) не отдаётся: сервер считает его ошибкой.
  */
 fun screenIntervals(events: List<Pair<Long, Int>>, sinceMs: Long, nowMs: Long): List<Pair<Long, Long>> {
     val out = mutableListOf<Pair<Long, Long>>()
@@ -22,7 +23,7 @@ fun screenIntervals(events: List<Pair<Long, Int>>, sinceMs: Long, nowMs: Long): 
             EV_SCREEN_OFF -> {
                 val start = onAt ?: continue
                 onAt = null
-                if (ts > sinceMs && ts > start) out.add(Pair(start / 1000, ts / 1000))
+                if (ts > sinceMs && ts / 1000 > start / 1000) out.add(Pair(start / 1000, ts / 1000))
             }
         }
     }

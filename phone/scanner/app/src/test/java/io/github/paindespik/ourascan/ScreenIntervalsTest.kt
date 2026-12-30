@@ -37,4 +37,11 @@ class ScreenIntervalsTest {
         // события позже nowMs не учитываем
         assertEquals(emptyList<Pair<Long, Long>>(), screenIntervals(ev, t + 60_000, t + 150_000))
     }
+
+    @Test
+    fun dropsSubSecondInterval() {
+        // ON и OFF в одной секунде: на сервере end == start → 422 всему пакету
+        val ev = listOf(t + 100 to on, t + 900 to off, t + 2_000 to on, t + 5_000 to off)
+        assertEquals(listOf((t / 1000 + 2) to (t / 1000 + 5)), screenIntervals(ev, t - 1, t + 600_000))
+    }
 }

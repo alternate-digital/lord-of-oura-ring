@@ -3,7 +3,7 @@
 Analysis time zone comes from TZ (ru.i18n.tz), not the process locale.
 Ключ ночи — дата пробуждения; вечер перед ней — день night − 1 (факторы, шаги, экран).
 
-CLI: python -m ru.report [--raw PATH] [--derived PATH] night [ДАТА] | week [ДАТА] | correlate
+CLI: python -m ru.report [--raw PATH] [--derived PATH] night [ДАТА] | week [ДАТА] | correlate | food [ДАТА]
 """
 import argparse
 import json
@@ -13,6 +13,7 @@ import statistics
 import sys
 from datetime import date, datetime, timedelta
 
+from ru import activity
 from ru import illness
 from ru.i18n import t, tz
 from ru.factors import get_factors
@@ -21,6 +22,8 @@ from ru.schema import ensure_ru_schema
 
 EPOCH_S = 30
 EARLY_N = 14          # меньше 14 ночей — «рано делать выводы» (дизайн, п. 129)
+LATE_MEAL_NIGHTS = 14  # проверка позднего ужина: ≥ 14 ночей кольца
+LATE_MEAL_MARKED = 4   # …и ≥ 4 ночи с late_meal=1 в дневнике
 STEPS_WINDOW_S = 3 * 3600
 SCREEN_WINDOW_S = 3600
 SCREEN_DAY_S = (24 * 3600, 12 * 3600)   # экран «известен», если телефон прислал хоть что-то за сутки до/12 ч после
@@ -235,6 +238,16 @@ def _diff(con_derived, night: str, rep: dict, start_unix):
             "bedtime_min": None if h[3] is None else round((start_unix - h[3]) / 60)}
 
 
+def _activity(der, raw, day: str) -> dict:
+    """Активность вечера: баллы дня, неделя на конец дня (04:00–03:59), цель, статус."""
+    import oura_core
+    age = activity.settings(der)["age"]
+    points = activity.day_points(der, raw, day, age)["points"]
+    wk = activity.week(der, raw, oura_core.activity_day_bounds(day)[1] - 1)
+    return {"day": day, "points": points, "week_points": wk["points"], "goal": wk["goal"],
+            "status": wk["status"]}
+
+
 def night_report(con_derived, con_raw, night: str) -> dict:
     ensure_ru_schema(con_derived)
     rows = _rows(con_derived, "SELECT * FROM sleep_scores WHERE night=?", (night,))
@@ -294,6 +307,8 @@ def night_report(con_derived, con_raw, night: str) -> dict:
     rep["illness"] = illness.check(con_derived, night)
     rep["plan"] = illness.adjust_plan(day_plan(con_derived, night), rep["illness"])
     rep["diff"] = _diff(con_derived, night, rep, s["start_unix"])
+    rep["activity"] = _activity(con_derived, con_raw, evening)
+    rep["food"] = _food_line(con_derived, con_raw, night)
     return rep
 
 
@@ -328,6 +343,92 @@ def week_report(con_derived, con_raw, end_night: str) -> dict:
     }
 
 
+def late_meal_check(con_derived) -> dict:
+    """Проверка «поздний ужин»: recovery_index ночей после отметки late_meal=1 против остальных.
+
+    ready — когда набралось ≥ 14 ночей кольца и ≥ 4 отметки; diff_h — насколько индекс
+    после поздних ужинов меньше (медианы, часы), match — доля таких ночей ниже медианы
+    ночей без отметки. Нет групп — None.
+    """
+    out = {"ready": False, "nights": 0, "marked": 0, "diff_h": None, "match": None}
+    try:
+        rows = con_derived.execute("SELECT night, recovery_index FROM sleep_scores"
+                                   " WHERE recovery_index IS NOT NULL").fetchall()
+    except sqlite3.Error:
+        return out
+    marked, plain = [], []
+    for night, value in rows:
+        eve = (date.fromisoformat(night) - timedelta(days=1)).isoformat()
+        lm = get_factors(con_derived, eve).get("late_meal")
+        if lm == "1":
+            marked.append(value)
+        elif lm == "0":
+            plain.append(value)
+    out["nights"], out["marked"] = len(rows), len(marked)
+    out["ready"] = len(rows) >= LATE_MEAL_NIGHTS and len(marked) >= LATE_MEAL_MARKED
+    if marked and plain:
+        base = _median(plain)
+        out["diff_h"] = round(base - _median(marked), 1)
+        out["match"] = round(sum(1 for v in marked if v < base) / len(marked), 2)
+    return out
+
+
+def _int_or_none(v):
+    return None if v is None else int(v)
+
+
+def food_report(con_derived, con_raw, day: str) -> dict | None:
+    """Данные вечернего разбора питания: день по правилам или что подтолкнуло, запас, вес,
+    что завтра. None — плана нет (раздел выключен)."""
+    from ru import food
+
+    ensure_ru_schema(con_derived)
+    p = food.plan(con_derived)
+    if not p:
+        return None
+    f = get_factors(con_derived, day)
+    w = food.weight_state(con_derived, day)
+    nxt = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+    return {
+        "day": day,
+        "diary": bool(f),
+        "rules": _int_or_none(f.get("rules")),
+        "trigger": f.get("trigger"),
+        "late_meal": _int_or_none(f.get("late_meal")),
+        "marks": food.marks(con_derived, day),
+        "treats": food.treats(con_derived, day),
+        "weight": w,
+        "body": food.composition_state(con_derived, day),
+        "to_goal": None if w["avg"] is None else round(w["avg"] - p["goal_kg"], 1),
+        "zone_text": food.ZONE_TEXT.get(w["zone"]),
+        "streak": food.streak(con_derived, day),
+        "tomorrow": {"guests": food.guests(con_derived, nxt) is not None},
+        "risk": food.risk(con_derived, con_raw, day, food.end_of(day)),
+        "red_week_plan": w["zone"] == "red",
+    }
+
+
+def _food_line(con_derived, con_raw, night: str):
+    """Строка питания утром: средняя, зона, до цели, запас, риск дня; None без плана.
+
+    Поздний ужин — только при food_settings.late_meal_show (включается вручную после проверки).
+    """
+    from ru import food
+
+    p = food.plan(con_derived)
+    if not p:
+        return None
+    w = food.weight_state(con_derived, night)
+    out = {"avg": w["avg"], "zone": w["zone"],
+           "to_goal": None if w["avg"] is None else round(w["avg"] - p["goal_kg"], 1),
+           "body": food.composition_state(con_derived, night),
+           "treats": food.treats(con_derived, night),
+           "risk": food.risk(con_derived, con_raw, night, food.morning_of(night))}
+    if food.late_meal_show(con_derived):
+        out["late_meal"] = food.late_meal_sig(con_derived, night)
+    return out
+
+
 def correlate(con_derived, con_raw) -> dict:
     hs = history_nights(con_derived)
     reps = [{**night_report(con_derived, con_raw, h["night"]), "wakes": h["wakes"]}   # порог 10 мин, как у истории
@@ -348,6 +449,7 @@ def correlate(con_derived, con_raw) -> dict:
         }
     return {"n": len(reps), "early": len(reps) < EARLY_N,
             "nights_with_wakes": sum(1 for r in reps if r["wakes"]), "factors": out,
+            "late_meal": late_meal_check(con_derived),
             "sources": {src: sum(1 for h in hs if h["source"] == src) for src in ("ring", "oura_export")}}
 
 
@@ -356,7 +458,7 @@ def main(argv=None) -> int:
     p.add_argument("--raw", default=os.environ.get("OURA_RAW_DB", "/data/oura.db"))
     p.add_argument("--derived", default=os.environ.get("OURA_DERIVED_DB", "/data/derived.db"))
     sub = p.add_subparsers(dest="cmd", required=True)
-    for name in ("night", "week"):
+    for name in ("night", "week", "food"):
         sp = sub.add_parser(name)
         sp.add_argument("day", nargs="?")
     sub.add_parser("correlate")
@@ -372,7 +474,13 @@ def main(argv=None) -> int:
         if a.cmd == "correlate":
             res = correlate(der, raw) if history_nights(der) else {
                 "n": 0, "early": True, "nights_with_wakes": 0, "factors": {},
+                "late_meal": late_meal_check(der),
                 "sources": {"ring": 0, "oura_export": 0}}
+        elif a.cmd == "food":
+            res = food_report(der, raw, a.day or datetime.now(tz()).date().isoformat())
+            if res is None:
+                print("error: no food plan — раздел «Питание» выключен", file=sys.stderr)
+                return 2
         else:
             day = a.day or (nights[-1] if nights else None)
             if day is None:

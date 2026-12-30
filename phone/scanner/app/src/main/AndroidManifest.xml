@@ -16,6 +16,13 @@
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- шагомер телефона TYPE_STEP_COUNTER -->
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
+    <!-- вес из Health Connect (Picooc), источник ru.food: source=hc -->
+    <uses-permission android:name="android.permission.health.READ_WEIGHT" />
+    <!-- состав тела с тех же весов: процент жира и сухая масса (0.13.0) -->
+    <uses-permission android:name="android.permission.health.READ_BODY_FAT" />
+    <uses-permission android:name="android.permission.health.READ_LEAN_BODY_MASS" />
+    <!-- чтение веса из воркера: без него Health Connect отдаёт данные только приложению на экране -->
+    <uses-permission android:name="android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- repli si un cycle expedited doit tourner en service de premier plan -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -29,6 +36,10 @@
     <uses-feature
         android:name="android.hardware.bluetooth_le"
         android:required="true" />
+
+    <queries>
+        <package android:name="com.google.android.apps.healthdata" />
+    </queries>
 
     <application
         android:name=".OuraApp"
@@ -69,6 +80,28 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+        <!-- Health Connect: экран пояснения «зачем вес» (Android 13 — по ACTION_SHOW_PERMISSIONS_RATIONALE,
+             14+ — через activity-alias с VIEW_PERMISSION_USAGE); только текст, поэтому exported -->
+        <!-- nosemgrep: java.android.security.exported_activity.exported_activity -->
+        <activity
+            android:name=".HealthRationaleActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+            <intent-filter>
+                <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
+            </intent-filter>
+        </activity>
+        <!-- nosemgrep: java.android.security.exported_activity.exported_activity -->
+        <activity-alias
+            android:name="ViewPermissionUsageActivity"
+            android:exported="true"
+            android:permission="android.permission.START_VIEW_PERMISSION_USAGE"
+            android:targetActivity=".HealthRationaleActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW_PERMISSION_USAGE" />
+                <category android:name="android.intent.category.HEALTH_PERMISSIONS" />
+            </intent-filter>
+        </activity-alias>
         <activity
             android:name=".AboutActivity"
             android:exported="false"
@@ -78,6 +111,11 @@
             android:exported="false"
             android:screenOrientation="portrait"
             android:windowSoftInputMode="adjustResize"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+        <activity
+            android:name=".FoodActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
 
         <!-- reprise immédiate quand le Bluetooth est rallumé
@@ -89,6 +127,11 @@
                 <action android:name="android.bluetooth.adapter.action.STATE_CHANGED" />
             </intent-filter>
         </receiver>
+
+        <!-- «+1» у уведомления о застолье (AppAlert, FoodActionReceiver) -->
+        <receiver
+            android:name=".FoodActionReceiver"
+            android:exported="false" />
 
         <!-- battement de cœur : alarme délivrée même en Doze -->
         <receiver

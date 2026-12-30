@@ -9,13 +9,13 @@ import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
-import android.util.Log
 import androidx.core.app.NotificationCompat
 import android.os.Build
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import org.json.JSONObject
 
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
@@ -188,14 +188,35 @@ class OuraWorker(ctx: Context, private val params: WorkerParameters) : Coroutine
                 log(if (json != null) "today: updated" else "today: server unreachable")
                 runCatching { VoiceAlert.check(appCtx, json) }
             }
-            // 4d. вечерний дневник: досылка ответа без сети и уведомление с 21:30
+            // 4c2. лента событий приложения (ru.alerts): ночь, стресс, перерыв, шаги, активность
+            log(runCatching { AppAlert.check(appCtx) }.getOrElse { "alerts: $it" })
+            // 4d. вечерний дневник: досылка ответа без сети (уведомление 19:04 — лентой, diary_ask)
             val dPrefs = appCtx.getSharedPreferences("oura", Context.MODE_PRIVATE)
             dPrefs.getString("diary_pending", null)?.let { body ->
                 val ok = Pusher.postDiary(appCtx, body)
                 log(if (ok) "diary: sent" else "diary: server unreachable")
                 if (ok && dPrefs.getString("diary_pending", null) == body) dPrefs.edit().remove("diary_pending").apply()
             }
-            runCatching { DiaryAlert.check(appCtx) }
+            // 4e. настройки активности, сохранённые без сети (goal/age/tg_notify)
+            dPrefs.getString(Pusher.SETTINGS_PENDING, null)?.let { body ->
+                val ok = Pusher.postSettings(appCtx, body)
+                log(if (ok) "settings: sent" else "settings: server unreachable")
+                if (ok && dPrefs.getString(Pusher.SETTINGS_PENDING, null) == body)
+                    dPrefs.edit().remove(Pusher.SETTINGS_PENDING).apply()
+            }
+            // 4f. отметки и вес питания без сети: очередь по порядку, до первой ошибки
+            val food = FoodQueue.load(dPrefs)
+            var sent = 0
+            for (item in food) {
+                if (!Pusher.replayFood(appCtx, item)) break
+                sent++
+            }
+            if (sent > 0) {
+                FoodQueue.save(dPrefs, FoodQueue.drop(food, sent))
+                log("food: sent $sent")
+            }
+            // 4g. вес из Health Connect (Picooc): 48 ч, по последней записи дня МСК, source=hc
+            HealthWeight.sync(appCtx, dPrefs)
         }
 
         // 5. persistance + notification
@@ -316,7 +337,7 @@ class OuraWorker(ctx: Context, private val params: WorkerParameters) : Coroutine
         runCatching { nm.notify(id, n) }
     }
 
-    private fun log(msg: String) = Log.i(TAG, msg)
+    private fun log(msg: String) = AppLog.i(TAG, msg)
 
     companion object {
         private const val TAG = "OuraWorker"

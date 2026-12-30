@@ -61,6 +61,9 @@ def save(con: sqlite3.Connection, day: str, factors: dict, note, now_unix: int) 
         con.executemany("INSERT OR REPLACE INTO factors VALUES (?, ?, ?, 'app', ?)",
                         [(day, k, v, int(now_unix)) for k, v in pairs.items()
                          if not (k == "note" and keep_note)])
+        # импорт внутри: ru.food сам импортирует ru.diary на уровне модуля
+        from ru.food import streak_done
+        streak_done(con, day)
 
 
 def state(con: sqlite3.Connection, day: str) -> dict:

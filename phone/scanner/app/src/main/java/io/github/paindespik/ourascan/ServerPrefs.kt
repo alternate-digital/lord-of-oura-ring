@@ -50,19 +50,34 @@ object ServerPrefs {
             (p[0] == 100 && p[1] in 64..127)       // CGNAT / Tailscale
     }
 
+    /** Границы настроек активности — те же, что на сервере (`ru/activity.py`). */
+    const val GOAL_MIN = 50
+    const val GOAL_MAX = 3000
+    const val AGE_MIN = 10
+    const val AGE_MAX = 100
+    const val GOAL_DEFAULT = 600
+
+    fun validGoal(v: Int) = v in GOAL_MIN..GOAL_MAX
+    fun validAge(v: Int) = v in AGE_MIN..AGE_MAX
+
+    /**
+     * Полные сохранённые настройки — как есть; иначе значения сборки (если они годны).
+     * Заполнение не только при первом запуске: 0.11.0-oss собрана без адреса, и у
+     * обновившихся приложений seeded=true при пустом url (10.12.2026).
+     */
+    fun resolve(storedUrl: String?, storedToken: String?, buildUrl: String, buildToken: String): Server? {
+        if (!storedUrl.isNullOrBlank() && !storedToken.isNullOrBlank()) return Server(storedUrl, storedToken)
+        val url = normalize(buildUrl).getOrNull() ?: return null
+        return if (buildToken.isBlank()) null else Server(url, buildToken.trim())
+    }
+
     fun load(ctx: Context): Server? {
         val p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (!p.getBoolean(K_SEEDED, false)) {
-            val e = p.edit().putBoolean(K_SEEDED, true)
-            val url = normalize(BuildConfig.OURA_SERVER).getOrNull()
-            if (url != null && BuildConfig.PHONE_TOKEN.isNotBlank()) {
-                e.putString(K_URL, url).putString(K_TOKEN, BuildConfig.PHONE_TOKEN)
-            }
-            e.apply()
-        }
-        val url = p.getString(K_URL, null).orEmpty()
-        val token = p.getString(K_TOKEN, null).orEmpty()
-        return if (url.isBlank() || token.isBlank()) null else Server(url, token)
+        val storedUrl = p.getString(K_URL, null)
+        val storedToken = p.getString(K_TOKEN, null)
+        val s = resolve(storedUrl, storedToken, BuildConfig.OURA_SERVER, BuildConfig.PHONE_TOKEN)
+        if (s != null && (s.url != storedUrl || s.token != storedToken)) save(ctx, s.url, s.token)
+        return s
     }
 
     fun save(ctx: Context, url: String, token: String) {

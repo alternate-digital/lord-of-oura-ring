@@ -50,14 +50,14 @@ class TestRuIngest(unittest.TestCase):
                                   {"start_unix": 5000, "end_unix": 5300}],
                        "ring_battery_pct": 64, "captured_unix": 9000})
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json(), {"screen_added": 2, "steps_added": 0, "battery": True})
+        self.assertEqual(r.json(), {"screen_added": 2, "steps_added": 0, "battery": True, "skipped": 0})
         self.assertEqual(self.rows("select * from screen_intervals order by 1"),
                          [(1000, 1600), (5000, 5300)])
         self.assertEqual(self.rows("select * from ring_battery"), [(9000, 64)])
 
     def test_battery_null(self):
         r = self.post({"screen": [], "ring_battery_pct": None, "captured_unix": 9000})
-        self.assertEqual(r.json(), {"screen_added": 0, "steps_added": 0, "battery": False})
+        self.assertEqual(r.json(), {"screen_added": 0, "steps_added": 0, "battery": False, "skipped": 0})
         self.assertEqual(self.rows("select * from ring_battery"), [])
 
     def test_screen_duplicates_ignored(self):
@@ -84,12 +84,20 @@ class TestRuIngest(unittest.TestCase):
                    "ring_battery_pct": None, "captured_unix": 2})
         self.assertEqual(self.rows("select * from screen_intervals"), [(100, 500)])
 
-    def test_rejects_bad_interval(self):
+    def test_bad_screen_interval_skipped(self):
+        # 11.12: интервал короче секунды (end == start) отклонял весь пакет телефона — 422 сутками
         for iv in ({"start_unix": 200, "end_unix": 200},
                    {"start_unix": 300, "end_unix": 200},
-                   {"start_unix": 0, "end_unix": 24 * 3600 + 1}):
-            r = self.post({"screen": [iv], "ring_battery_pct": None, "captured_unix": 1})
-            self.assertEqual(r.status_code, 422, iv)
+                   {"start_unix": 0, "end_unix": 24 * 3600 + 1},
+                   {"start_unix": "x"}):
+            r = self.post({"screen": [iv, {"start_unix": 1000, "end_unix": 1600}],
+                           "ring_battery_pct": 50, "captured_unix": 1})
+            self.assertEqual(r.status_code, 200, iv)
+            self.assertEqual(r.json()["skipped"], 1, iv)
+        self.assertEqual(self.rows("select * from screen_intervals"), [(1000, 1600)])
+        self.assertEqual(self.rows("select * from ring_battery"), [(1, 50)])
+
+    def test_rejects_bad_battery(self):
         r = self.post({"screen": [], "ring_battery_pct": 150, "captured_unix": 1})
         self.assertEqual(r.status_code, 422)
         self.assertFalse(os.path.exists(self.der) and self.rows(
@@ -112,13 +120,16 @@ class TestRuIngest(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json()["steps_added"], 0)
 
-    def test_rejects_bad_steps(self):
+    def test_bad_steps_skipped(self):
         for iv in ({"start_unix": 1000, "end_unix": 1900, "steps": -1},
                    {"start_unix": 1000, "end_unix": 1900, "steps": 50001},
                    {"start_unix": 1000, "end_unix": 1000 + 12 * 3600 + 1, "steps": 10},
                    {"start_unix": 1900, "end_unix": 1000, "steps": 10}):
-            r = self.post({"screen": [], "captured_unix": 9000, "steps": [iv]})
-            self.assertEqual(r.status_code, 422, iv)
+            r = self.post({"screen": [], "captured_unix": 9000,
+                           "steps": [iv, {"start_unix": 5000, "end_unix": 5600, "steps": 70}]})
+            self.assertEqual(r.status_code, 200, iv)
+            self.assertEqual(r.json()["skipped"], 1, iv)
+        self.assertEqual(self.rows("SELECT * FROM phone_steps"), [(5000, 5600, 70)])
 
 
 @unittest.skipIf(TestClient is None, "fastapi не установлен")

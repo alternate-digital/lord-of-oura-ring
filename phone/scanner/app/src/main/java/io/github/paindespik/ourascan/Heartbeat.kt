@@ -6,7 +6,6 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.SystemClock
-import android.util.Log
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.OutOfQuotaPolicy
@@ -42,7 +41,7 @@ object Heartbeat {
             SystemClock.elapsedRealtime() + delayMs,
             pi
         )
-        Log.i(TAG, "battement programmé dans ${delayMs / 1000} s")
+        AppLog.i(TAG, "battement programmé dans ${delayMs / 1000} s")
     }
 
     const val TAG = "OuraWorker"
@@ -50,7 +49,7 @@ object Heartbeat {
 
 class HeartbeatReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
-        Log.i(Heartbeat.TAG, "battement → cycle + réarmement")
+        AppLog.i(Heartbeat.TAG, "battement → cycle + réarmement")
         // REPLACE et non KEEP : avec KEEP, un travail resté en attente de
         // reprise (backoff) bloquait définitivement tous les battements suivants.
         WorkManager.getInstance(ctx).enqueueUniqueWork(
@@ -68,7 +67,7 @@ class HeartbeatReceiver : BroadcastReceiver() {
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
-        Log.i(Heartbeat.TAG, "boot → réarmement du battement")
+        AppLog.i(Heartbeat.TAG, "boot → réarmement du battement")
         Heartbeat.schedule(ctx, 60_000)
     }
 }

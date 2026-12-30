@@ -590,6 +590,24 @@ def night_closed(con, axis, night, now):
     return False, None
 
 
+def ring_data_end(con, axis, end, now):
+    """Dernier horodatage de l'anneau (unix|None) parmi les données captées à `now`, à partir
+    de fin − 1 h. Sert au résumé du matin (ru.notify) : il part quand l'anneau a
+    ≥ 20 min de données APRÈS la fin du sommeil. Tant que l'on dort, la fin de la nuit suit
+    la fin des données ; les tags du mode sommeil (114/96) continuent quand on reste couché
+    éveillé, ils ne disent donc rien. Horodatages au-delà de now + 10 min ignorés."""
+    data = None
+    for rt, cap in oc.rows(con, "SELECT ring_timestamp, captured_unix FROM events"
+                                " WHERE captured_unix>=? AND captured_unix<=?",
+                           (int(end) - 3600, int(now))):
+        t = axis(rt, cap)
+        if t is None or t < end - 3600 or t > now + 600:
+            continue
+        if data is None or t > data:
+            data = t
+    return int(data) if data is not None else None
+
+
 # ---------------------------------------------------------------- schéma
 
 SLEEP_COLS = [
@@ -609,6 +627,7 @@ SLEEP_COLS = [
     ("hr_stable_at", "INTEGER"), ("temp_ecore", "REAL"), ("brief_hash", "TEXT"),
     ("timing_shift", "REAL"), ("timing_habit", "REAL"),
     ("forced_awake_min", "REAL"), ("off_min", "REAL"), ("ring_stop_unix", "INTEGER"),
+    ("ring_data_unix", "INTEGER"),
     ("input_hash", "TEXT"), ("ts", "INTEGER"),
 ]
 
@@ -1608,6 +1627,8 @@ def run(db, derived, briefing=False, recompute_all=False, now=None, log=print):
         last = nights_raw[-1]
         closed, _why = night_closed(con, axis, last, now)
         der.execute("UPDATE sleep_scores SET provisional=? WHERE night=?", (int(not closed), last["night"]))
+        der.execute("UPDATE sleep_scores SET ring_data_unix=? WHERE night=?",
+                    (ring_data_end(con, axis, last["end_unix"], now), last["night"]))
         if not closed:
             log(f"nightly: nuit {last['night']} en cours (aucun signe d'éveil après "
                 f"{datetime.fromtimestamp(last['end_unix']).strftime('%H:%M')}) — provisoire, pas de résumé")

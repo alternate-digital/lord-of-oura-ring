@@ -15,17 +15,19 @@ from datetime import date
 
 from ru.schema import ensure_ru_schema
 
-FACTOR_KEYS = {"caffeine_last": "HH:MM", "meditation": "0|1", "mind_load": "1-5",
+FACTOR_KEYS = {"caffeine_last": "0|HH:MM", "meditation": "0|1", "mind_load": "1-5",
                "alcohol": "0|1", "late_meal": "0|1", "workout": "0|1|HH:MM",
-               "walk": "0|1", "note": "text"}
+               "walk": "0|1", "rules": "0|1", "trigger": "text100", "note": "text"}
 
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _CHECK = {
     "HH:MM": lambda v: bool(_HHMM.match(v)),
     "0|1": lambda v: v in ("0", "1"),
     "1-5": lambda v: v in ("1", "2", "3", "4", "5"),
+    "0|HH:MM": lambda v: v == "0" or bool(_HHMM.match(v)),  # 0 — кофеина не было
     "0|1|HH:MM": lambda v: v in ("0", "1") or bool(_HHMM.match(v)),
     "text": lambda v: 0 < len(v) <= 500,
+    "text100": lambda v: 0 < len(v) <= 100,
 }
 
 
@@ -53,6 +55,12 @@ def add_factors(con: sqlite3.Connection, day: str, pairs: dict, source: str = "t
     with con:
         con.executemany("INSERT OR REPLACE INTO factors VALUES (?, ?, ?, ?, ?)",
                         [(day, k, str(v).strip(), source, now) for k, v in pairs.items()])
+
+
+def remove_factor(con: sqlite3.Connection, day: str, key: str) -> None:
+    ensure_ru_schema(con)
+    with con:
+        con.execute("DELETE FROM factors WHERE day = ? AND key = ?", (day, key))
 
 
 def get_factors(con: sqlite3.Connection, day: str) -> dict:

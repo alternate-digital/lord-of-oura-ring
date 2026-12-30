@@ -7,5 +7,6 @@ class OuraApp : Application() {
     override fun onCreate() {
         super.onCreate()
         AppLang.apply(this)
+        AppLog.init(this)   // журнал и обработчик падений — до первого воркера (0.13.0)
     }
 }

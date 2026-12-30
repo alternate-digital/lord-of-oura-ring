@@ -33,6 +33,13 @@ any check fails and prints `All checks passed` otherwise.
 Needed on `PATH`: `gitleaks`, `semgrep`, `bandit`, `pip-audit`, `osv-scanner`,
 `trivy`; for `--android` also a JDK 17+ and the Android SDK.
 
+## Result for v0.13.1
+
+gitleaks, semgrep, bandit, pip-audit, osv-scanner and trivy pass on the release
+tree. New since v0.9.0: the app reads weight, body fat and lean mass from
+Health Connect after you grant access, and sends its log to your server only
+when you tap "Send log". Android lint and detekt were not re-run.
+
 ## Result for v0.9.0
 
 All checks pass on the release tree. What was changed on the way:

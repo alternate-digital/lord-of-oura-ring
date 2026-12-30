@@ -73,6 +73,28 @@ class TodayTextTest {
         assertEquals(" (кольцо ×1,6)", TodayText.ringK(1.648))
     }
 
+    @Test fun activityPointsLine() {
+        val w = ActWeek("2026-12-07", 600, 340, listOf(80, 60, null, null, null, null, null),
+            0.3, "behind", 0.1)
+        assertEquals("12 баллов сегодня · неделя 340 из 600",
+            TodayText.activityPoints(Activity(4200, 30, 12, 0, 180, 1900, points = 12, week = w)))
+        assertNull(TodayText.activityPoints(Activity(4200, 30, 12, 0, 180, 1900)))
+        assertNull(TodayText.activityPoints(null))
+    }
+
+    @Test fun segmentLine() {
+        // 17:33–18:46 МСК 08.12.2026
+        val s = ActSegment(1796740380L, 1796744760L, 73, 4.5, 96, 110, 92, "house")
+        assertEquals("17:33–18:46 · 73 мин · MET 4,5 · пульс 96 · по дому", TodayText.segment(s, msk))
+        assertEquals("17:33–18:46 · 73 мин · MET 4,5 · пульс 96 · что это было?",
+            TodayText.segment(s.copy(label = null), msk))
+        assertEquals("17:33–18:46 · 73 мин · что это было?",
+            TodayText.segment(s.copy(label = null, met = null, hr = null), msk))
+        assertEquals("прогулка", TodayText.actLabel("walk"))
+        assertNull(TodayText.actLabel("fishing"))
+        assertNull(TodayText.actLabel(null))
+    }
+
     @Test fun battery() {
         assertEquals("Заряд кольца 27 % — заряди кольцо", TodayText.battery(27))
         assertEquals("Заряд кольца 80 %", TodayText.battery(80))
@@ -94,5 +116,16 @@ class TodayTextTest {
         L10n.lang = Lang.EN
         assertTrue(TodayText.stress(null).startsWith("Stress"))
         assertEquals("5 h 27 min", TodayText.hm(327))
+    }
+
+    // /4195: на пузыре «Сон» — сколько было каждой фазы; доля — от времени сна (без бодрствования).
+    @Test fun stageLinesForGlassSleep() {
+        val s = Sleep(null, null, 485, null, null, null, emptyList(), null, 60, 103, 322, 68, null, 30, "")
+        assertEquals(listOf("глубокий 1 ч · 12 %", "REM 1 ч 43 мин · 21 %", "лёгкий 5 ч 22 мин · 66 %", "бодрствование 1 ч 8 мин"),
+            TodayText.stageLines(s))
+        val bare = Sleep(null, null, 400, null, null, null, emptyList(), null, null, null, null, null, null, 30, "")
+        assertEquals(emptyList<String>(), TodayText.stageLines(bare))
+        val zero = Sleep(null, null, 0, null, null, null, emptyList(), null, 0, 0, 0, 5, null, 30, "")
+        assertEquals(listOf("глубокий 0 мин", "REM 0 мин", "лёгкий 0 мин", "бодрствование 5 мин"), TodayText.stageLines(zero))
     }
 }

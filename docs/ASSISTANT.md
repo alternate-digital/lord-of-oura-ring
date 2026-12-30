@@ -19,7 +19,8 @@ cron */5 ─► bin/oura-notify ─► bin/oura ru.notify pending   (JSON queue)
 - One event per run. The text is one line, control characters removed, always
   starting with `[oura] `.
 - The command also gets `OURA_EVENT_KIND` (`night`, `diary_note`, `stress`,
-  `break`, `steps`, `card_day`, `card_week`, `week_review`) and `OURA_EVENT_KEY`
+  `break`, `steps`, `card_day`, `card_week`, `week_review` and others, see
+  `serveur/ru/notify.py`) and `OURA_EVENT_KEY`
   in its environment.
 - `flock` prevents overlapping runs. Log: `~/.local/state/oura-notify.log`
   (last 500 lines).

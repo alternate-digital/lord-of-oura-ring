@@ -74,7 +74,7 @@ class GlassView(ctx: Context) : View(ctx) {
     private var dragAcc = 0f
 
     // плавающие капли-меню
-    private val floaters = Floaters(FloatCards.HOMES)
+    private var floaters = Floaters(FloatCards.homes(false))
     private var cards = FloatCards.cards(null)
     private var held: Floaters.Body? = null
     private var downAt = 0L
@@ -90,6 +90,9 @@ class GlassView(ctx: Context) : View(ctx) {
     private var soundOn = prefs.getBoolean("glass_sound", true)
     private var vol = prefs.getInt("glass_vol", 100)
     private var vibOn = prefs.getBoolean("glass_vib", true)
+    // фон пузыря: непрозрачность, % и цвет
+    private var bubbleAlpha = prefs.getInt("bubble_alpha", BubbleBg.DEFAULT_ALPHA)
+    private var bubbleColor = prefs.getInt("bubble_color", BubbleBg.DEFAULT_COLOR)
     private val pool: SoundPool = SoundPool.Builder().setMaxStreams(4).setAudioAttributes(
         AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build()).build()
@@ -122,13 +125,14 @@ class GlassView(ctx: Context) : View(ctx) {
     private val toastSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 25f, ctx.resources.displayMetrics)
     private val toastP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
-        typeface = runCatching {
-            Typeface.Builder(ctx.assets, "fonts/Comfortaa.ttf").setFontVariationSettings("'wght' 600").build()
-        }.getOrNull() ?: Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        typeface = AppFont.get(ctx)
     }
     private val toastBlur = Array(6) { i -> if (i == 0) null else BlurMaskFilter(toastSize * 0.05f * i, BlurMaskFilter.Blur.NORMAL) }
     private val toastW = FloatArray(64)
     private val rowBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x1AFFFFFF }
+    private val obsidian = ObsidianPainter(ctx.resources.displayMetrics.density)
+    private var pressRow = -1
+    private var pressAt = 0L
     private val rowRect = RectF()
     private val glow = ArrayList<Paint>()
     private val body = ArrayList<Paint>()
@@ -178,6 +182,24 @@ class GlassView(ctx: Context) : View(ctx) {
     private val barBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0x33FFFFFF; strokeCap = Paint.Cap.ROUND }
     private val barFg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF6EFFB0.toInt(); strokeCap = Paint.Cap.ROUND }
     private val TRACK = 5
+    // пузырь «Питание»: кнопки веса/запаса/гостей и «+1»
+    private val F_WEIGHT = 0
+    private val F_TREAT = 1
+    private val F_GUESTS = 2
+    private val F_PLUS = 3
+    private val foodBtn = ArrayList<RectF>()
+    // стресс по дням: null — день выбирается сам (StressDays.pick), иначе — выбран стрелками ‹ ›
+    private var stressDay: String? = null
+    private var stressSel: Stress? = null
+    private var stressLoading = false
+    private var stressErr = false
+    /** Номер запроса дня: ответ на устаревший запрос (пролистали дальше) отбрасывается. */
+    private var stressGen = 0
+    private val stressPrevBtn = RectF()
+    private val stressNextBtn = RectF()
+    private var stressPrevDay: String? = null
+    private var stressNextDay: String? = null
+    private val foodBtnAct = ArrayList<Int>()
     // голос ассистента в пузыре «Самочувствие» (glass16): MediaPlayer как в MainActivity.onVoice
     private var voicePlayer: MediaPlayer? = null
     private var voiceId = -1L
@@ -210,17 +232,29 @@ class GlassView(ctx: Context) : View(ctx) {
         super.onDetachedFromWindow()
     }
 
+    // вернулись с экрана (вес, дневник…) — подхватить свежий today_json из prefs
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && prefs.contains("today_json")) loadToday()
+    }
+
     private fun loadToday() {
         val today = prefs.getString("today_json", null)?.let { TodayParser.parse(it) }
         this.today = today
-        cards = FloatCards.cards(today)
+        cards = FloatCards.cards(today, ringAtMs = prefs.getLong("last_ok_unix", 0L) * 1000,
+            serverAtMs = prefs.getLong(Pusher.SERVER_AT, 0L))
+        // пузырь «Питание» появляется/исчезает вместе с планом на сервере — пересобрать капли под новое число
+        val hasFood = today?.food != null
+        if (floaters.bodies.size != FloatCards.homes(hasFood).size) {
+            floaters = Floaters(FloatCards.homes(hasFood))
+            if (width > 0) floaters.resize(width.toFloat(), height.toFloat())
+        }
         if (width > 0) brushes()
         val s = today?.sleep
         hasHyp = s != null && s.hypStages.isNotEmpty()
         if (s != null && hasHyp) hyp.set(s)
-        val st = today?.stress?.takeIf { it.status == "ok" && it.windows.isNotEmpty() }
-        hasStress = st != null
-        if (st != null) stressV.set(st)
+        stressDay?.let { d -> StressDays.local(today, d)?.let { stressSel = it; stressErr = false; stressLoading = false } }
+        applyStress()
         hasWeek = today?.week?.isNotEmpty() == true
         if (today != null && hasWeek) weekV.set(today.week, today.weekNormMin)
         // размер овала — важность: в норме мелкий, на что смотреть — крупнее остальных
@@ -337,9 +371,9 @@ class GlassView(ctx: Context) : View(ctx) {
         c.translate(b.x, b.y)
         c.rotate(ang); c.scale(st, 1f / st); c.rotate(-ang)
         c.scale(rx / r, ry / r)
-        // заряд ≤ 10 % — красный пузырь «дышит»
-        val alarm = i == FloatCards.BATTERY && FloatCards.batteryAlarm(today?.battery)
-        if (alarm) {
+        // заряд ≤ 10 % и 2 дня без движения (idle2) — пузырь «дышит»
+        val breathes = FloatCards.pulses(i, cards.getOrNull(i), today?.battery)
+        if (breathes) {
             val k = FloatCards.pulse((SystemClock.uptimeMillis() - t0) / 1000f)
             c.scale(k, k)
             glow[i].alpha = (a * (0.6f + 4f * (k - 0.92f))).toInt().coerceIn(0, 255)
@@ -356,6 +390,7 @@ class GlassView(ctx: Context) : View(ctx) {
     /** Раскрытие — растекающееся масло: край колышется, по кромке плёнка, внутри текст и график. */
     private fun drawOil(c: Canvas, i: Int, b: Floaters.Body, card: FloatCards.Card, rx: Float, ry: Float, o: Float, t: Float) {
         oilBlob(c, b.x, b.y, rx, ry, o, b.oV, t, i, cards[i].tint and 0xFFFFFF)
+        if (i == 2) { stressPrevBtn.setEmpty(); stressNextBtn.setEmpty() }
         if (o < 0.35f) return
         // не влезло — пятно растягивается, пока не влезет или не займёт почти весь экран
         if (drawOilText(c, i, b, card, rx, ry, o) && b.open && o > 0.95f) b.stretch = min(1f, b.stretch + 0.03f)
@@ -378,8 +413,8 @@ class GlassView(ctx: Context) : View(ctx) {
         oilPath.close()
         val a = min(1f, o * 1.6f)
         oil.shader = RadialGradient(cx, cy - ry * 0.3f, max(rx, ry) * 1.2f,
-            // фон под текстом — глубокий синий, у кромки — отсвет цвета капли
-            intArrayOf(0xF5000000.toInt() or 0x0C1F6E, 0xF0000000.toInt() or 0x07134A, (0xE0 shl 24) or (0x040C30 + (tint shr 3 and 0x1F1F1F))),
+            // фон под текстом — цвет и прозрачность из настроек, у кромки — отсвет цвета капли
+            BubbleBg.fill(bubbleAlpha, bubbleColor, tint),
             floatArrayOf(0f, 0.7f, 1f), Shader.TileMode.CLAMP)
         oil.alpha = (255 * a).toInt()
         oilGlow.color = (0x55 shl 24) or tint; oilGlow.alpha = (0x55 * a).toInt()
@@ -409,6 +444,7 @@ class GlassView(ctx: Context) : View(ctx) {
         val vw = tValue.measureText(card.value)
         if (vw > fit) tValue.textSize *= fit / vw
         c.drawText(card.value, b.x, y, tValue)
+        if (i == 2) drawStressArrows(c, b, rx, ry, y, min(vw, fit), wText, ta)
         if (card.sub.isNotEmpty()) {
             tSub.textSize = sp(16f); tSub.alpha = (0xB0 * ta).toInt()
             y += tSub.textSize * 1.4f
@@ -416,13 +452,17 @@ class GlassView(ctx: Context) : View(ctx) {
         }
         val bottom = b.y + ry * 0.92f
         when (i) {
-            0 -> {   // сон: гипнограмма и неделя, как на «Сегодня»
+            0 -> {   // сон: гипнограмма, фазы и неделя, как на «Сегодня»
+                val stg = today?.sleep?.let { TodayText.stageLines(it) }.orEmpty()
                 if (hasHyp) {
                     val ny = chart(c, hyp, b, rx, ry, y + sp(12f), sp(106f), wText, ta, bottom)
                     if (ny == null) cut = true else {
                         tSub.textSize = sp(12f); tSub.alpha = (0xB0 * ta).toInt()
-                        y = lines(c, hyp.eventsLine(), tSub, tSub.textSize * 1.3f, b, rx, ry, ny + sp(4f), wText, bottom)
+                        y = lines(c, stg + hyp.eventsLine(), tSub, tSub.textSize * 1.3f, b, rx, ry, ny + sp(4f), wText, bottom)
                     }
+                } else if (stg.isNotEmpty()) {
+                    tSub.textSize = sp(12f); tSub.alpha = (0xB0 * ta).toInt()
+                    y = lines(c, stg, tSub, tSub.textSize * 1.3f, b, rx, ry, y + sp(10f), wText, bottom)
                 }
                 if (hasWeek && y + sp(30f) + sp(100f) > bottom) cut = true
                 if (hasWeek && y + sp(30f) + sp(100f) <= bottom) {
@@ -442,6 +482,7 @@ class GlassView(ctx: Context) : View(ctx) {
             }
             TRACK -> y = drawTracks(c, b, rx, ry, y + sp(14f), wText, ta, bottom)
             FloatCards.VOICE -> y = drawVoices(c, b, rx, ry, y + sp(14f), wText, ta, bottom)
+            FloatCards.FOOD -> y = drawFood(c, b, rx, ry, y + sp(14f), wText, ta, bottom)
         }
         if (!(i == 2 && hasStress) && card.spark.size > 1) {
             val hS = sp(56f)
@@ -632,6 +673,152 @@ class GlassView(ctx: Context) : View(ctx) {
         return true
     }
 
+    // ── стресс по дням: подпись дня в карточке, стрелки ‹ › у минут ──
+    /** Показываемый день стресса: график, карточка пузыря 2. */
+    private fun applyStress() {
+        val t = today
+        val d = stressDay
+        val shown = if (d == null) StressDays.pick(t) else stressSel
+        hasStress = StressDays.usable(shown)
+        if (hasStress) stressV.set(shown!!)
+        if (cards.size <= 2) return
+        val note = when { d == null || shown != null -> null; stressLoading -> L10n.t("sd.loading"); stressErr -> L10n.t("sd.failed"); else -> null }
+        cards = cards.toMutableList().also { it[2] = FloatCards.stressCard(shown, t?.day ?: "", d ?: shown?.day, note) }
+    }
+
+    /** День, который сейчас в пузыре стресса. */
+    private fun stressShownDay(): String? = stressDay ?: today?.let { t -> StressDays.pick(t)?.day?.ifEmpty { null } ?: t.day }
+
+    /** Перейти к дню [day]: из /ingest/today, если он там есть, иначе — запрос GET /ingest/stress. */
+    private fun stressGo(day: String) {
+        val t = today ?: return
+        stressDay = day
+        val gen = ++stressGen
+        stressErr = false
+        val loc = StressDays.local(t, day)
+        if (loc != null) { stressLoading = false; stressSel = loc; applyStress(); invalidate(); return }
+        stressSel = null; stressLoading = true; applyStress(); invalidate()
+        val app = context.applicationContext
+        Thread {
+            val st = runCatching { runBlocking { Pusher.fetchStress(app, day) } }.getOrNull()
+            post {
+                if (released || gen != stressGen) return@post
+                stressLoading = false
+                if (st == null) stressErr = true else stressSel = st
+                applyStress(); invalidate()
+            }
+        }.start()
+    }
+
+    /** Пузырь стресса схлопнут — снова сам выбирает день. */
+    private fun stressAuto() {
+        if (stressDay == null) return
+        stressDay = null; stressSel = null; stressLoading = false; stressErr = false; stressGen++
+        applyStress()
+    }
+
+    /** Стрелки по бокам минут; недоступная — тусклая и без касания. */
+    private fun drawStressArrows(c: Canvas, b: Floaters.Body, rx: Float, ry: Float, yBase: Float, valueW: Float, wText: Float, ta: Float) {
+        val t = today
+        val day = stressShownDay()
+        stressPrevDay = if (t != null && day != null) StressDays.prev(day, t.day) else null
+        stressNextDay = if (t != null && day != null) StressDays.next(day, t.day) else null
+        val hh = sp(56f)
+        val top = yBase - hh * 0.75f
+        val half = min(spanW(b, rx, ry, top, top + hh, wText) / 2f, max(valueW / 2f + sp(52f), sp(90f)))
+        if (half < valueW / 2f + sp(24f)) { stressPrevBtn.setEmpty(); stressNextBtn.setEmpty(); return }
+        tValue.textSize = sp(40f)
+        for ((rect, target, glyph, sign) in listOf(
+            Quad(stressPrevBtn, stressPrevDay, "‹", -1f), Quad(stressNextBtn, stressNextDay, "›", 1f))) {
+            val cx = b.x + sign * (half - hh / 2f)
+            rect.set(cx - hh / 2f, top, cx + hh / 2f, top + hh)
+            tValue.alpha = ((if (target != null) 0xE6 else 0x40) * ta).toInt()
+            c.drawText(glyph, cx, yBase, tValue)
+        }
+    }
+
+    private data class Quad(val rect: RectF, val day: String?, val glyph: String, val sign: Float)
+
+    /** Тап по стрелке в раскрытом «Стрессе»; true — тап занят (и по тусклой стрелке, чтобы пузырь не схлопнулся). */
+    private fun stressTap(x: Float, y: Float): Boolean {
+        val day = when {
+            stressPrevBtn.contains(x, y) -> stressPrevDay ?: return true
+            stressNextBtn.contains(x, y) -> stressNextDay ?: return true
+            else -> return false
+        }
+        haptic(VibrationEffect.Composition.PRIMITIVE_TICK, 0.5f)
+        stressGo(day)
+        return true
+    }
+
+    // ── пузырь «Питание»: ряд кнопок, в день застолья — ещё «+1» ──
+    private fun drawFood(c: Canvas, b: Floaters.Body, rx: Float, ry: Float, top: Float, wText: Float, ta: Float, bottom: Float): Float {
+        foodBtn.clear(); foodBtnAct.clear()
+        val f = today?.food ?: return top
+        val labels = ArrayList<Pair<String, Int>>()
+        labels += L10n.t("f.weight") to F_WEIGHT
+        labels += L10n.t("f.treat") to F_TREAT
+        labels += L10n.t("f.guests") to F_GUESTS
+        val g = f.guests
+        if (g != null && g.limit != null) labels += L10n.t("f.plus", g.count, g.limit) to F_PLUS
+        val hh = sp(42f)
+        if (top + hh > bottom) { cut = true; return top }
+        val w = spanW(b, rx, ry, top, top + hh, wText)
+        if (w < sp(200f)) { cut = true; return top }
+        val pad = sp(4f)
+        val n = labels.size
+        val bw = (w - pad * (n - 1)) / n
+        var x0 = b.x - w / 2
+        for ((label, act) in labels) {
+            val rect = RectF(x0, top, x0 + bw, top + hh)
+            rowBg.alpha = (0x1A * ta).toInt()
+            c.drawRoundRect(rect, sp(14f), sp(14f), rowBg)
+            tDet.textSize = sp(if (act == F_PLUS) 19f else 15f)
+            tDet.alpha = (0xF0 * ta).toInt()
+            c.drawText(ellipsize(label, tDet, bw - sp(14f)), rect.centerX(), top + hh * 0.74f, tDet)
+            foodBtn += rect; foodBtnAct += act
+            x0 += bw + pad
+        }
+        return top + hh + sp(12f)
+    }
+
+    /** Тап по кнопке в раскрытом «Питании»; true — тап занят. */
+    private fun foodTap(x: Float, y: Float): Boolean {
+        for (i in foodBtn.indices) if (foodBtn[i].contains(x, y)) {
+            when (foodBtnAct[i]) {
+                F_WEIGHT -> openFood("weight")
+                F_TREAT -> openFood("treat")
+                F_GUESTS -> openFood("guests")
+                F_PLUS -> foodPlus()
+            }
+            haptic(VibrationEffect.Composition.PRIMITIVE_TICK, 0.5f)
+            return true
+        }
+        return false
+    }
+
+    private fun openFood(mode: String) {
+        stopVoice()
+        context.startActivity(android.content.Intent(context, FoodActivity::class.java).putExtra("mode", mode))
+    }
+
+    /** «+1» в день застолья — отметка plus; без сети кладётся в FoodQueue, пузырь обновляется после ответа. */
+    private fun foodPlus() {
+        val app = context.applicationContext
+        val day = today?.day ?: return
+        val body = "{\"day\":\"$day\",\"kind\":\"plus\"}"
+        Thread {
+            val ok = Config.configured(app) && runCatching { runBlocking { Pusher.postMark(app, body) } }.getOrNull() != null
+            if (!ok) {
+                val p = app.getSharedPreferences("oura", Context.MODE_PRIVATE)
+                FoodQueue.save(p, FoodQueue.add(FoodQueue.load(p), FoodQueue.Item(Pusher.FOOD_MARK_PATH, body)))
+            } else {
+                val json = runCatching { runBlocking { Pusher.fetchToday(app) } }.getOrNull()
+                post { if (json != null) loadToday() }
+            }
+        }.start()
+    }
+
     /** Как MainActivity.onVoice: тот же — пауза/продолжение; другой — остановить, скачать и играть. */
     private fun onVoice(id: Long) {
         val p = voicePlayer
@@ -754,8 +941,9 @@ class GlassView(ctx: Context) : View(ctx) {
             r0 + (sp[2] - r0) * o, r0 + (sp[3] - r0) * o)
     }
 
-    private val ROWS = 10
-    private fun rowY(g: FloatArray, k: Int) = g[1] - 0.48f * g[3] + k * 0.106f * g[3]
+    private val ROWS = 12
+    // 12 строк от −0.52 до +0.52 полуоси
+    private fun rowY(g: FloatArray, k: Int) = g[1] + (-0.52f + k * 1.04f / (ROWS - 1)) * g[3]
 
     /** Полуширина плашки строки: по ширине эллипса на этой высоте. */
     private fun rowHalfW(g: FloatArray, k: Int): Float {
@@ -772,7 +960,9 @@ class GlassView(ctx: Context) : View(ctx) {
         5 -> L10n.t("glass.diary")
         6 -> L10n.t("glass.server")
         7 -> L10n.t("glass.language", langName(AppLang.choice(context)))
-        8 -> L10n.t("glass.plain")
+        8 -> L10n.t("glass.bubble_alpha", bubbleAlpha)
+        9 -> L10n.t("glass.bubble_color", L10n.t("bubble.color." + BubbleBg.COLORS.getOrElse(bubbleColor) { BubbleBg.COLORS[0] }.key))
+        10 -> L10n.t("glass.plain")
         else -> L10n.t("glass.about")
     }
 
@@ -790,17 +980,26 @@ class GlassView(ctx: Context) : View(ctx) {
         if (o < 0.35f) return
         val ta = ((o - 0.35f) / 0.5f).coerceIn(0f, 1f)
         c.save(); c.clipPath(oilPath)
+        // меню настроек — шрифтом надписи «Синхронизация началась»
+        val labelFace = tLabel.typeface; val detFace = tDet.typeface
+        tLabel.typeface = AppFont.get(context, bold = true); tDet.typeface = AppFont.get(context)
         tLabel.textSize = sp(18f); tLabel.alpha = (0xCC * ta).toInt()
         c.drawText(L10n.t("glass.settings"), g[0], g[1] - 0.66f * g[3], tLabel)
         tDet.textSize = sp(18f); tDet.alpha = (0xF0 * ta).toInt()
-        rowBg.alpha = (0x1A * ta).toInt()
-        val hh = 0.046f * g[3]
+        val hh0 = 0.040f * g[3]
+        val ms = SystemClock.uptimeMillis() - pressAt
+        val base = tDet.textSize
         for (k in 0 until ROWS) {
-            val y = rowY(g, k); val hw = rowHalfW(g, k)
+            // обсидиановая плашка с бегущим бликом; нажатая — вспыхивает и раздувается
+            val (sc, flash) = if (k == pressRow) Obsidian.press(ms) else 1f to 0f
+            val y = rowY(g, k); val hw = rowHalfW(g, k) * sc; val hh = hh0 * sc
             rowRect.set(g[0] - hw, y - hh, g[0] + hw, y + hh)
-            c.drawRoundRect(rowRect, hh, hh, rowBg)
+            obsidian.draw(c, rowRect, hh, ta, Obsidian.sheen(t, k), flash)
+            tDet.textSize = base * sc
             c.drawText(ellipsize(rowText(k), tDet, 2f * hw - hh), g[0], y + tDet.textSize * 0.35f, tDet)
         }
+        tDet.textSize = base
+        tLabel.typeface = labelFace; tDet.typeface = detFace
         c.restore()
     }
 
@@ -814,7 +1013,7 @@ class GlassView(ctx: Context) : View(ctx) {
     /** Номер строки под пальцем или -1. */
     private fun settingsRow(x: Float, y: Float): Int {
         val g = setGeom()
-        for (k in 0 until ROWS) if (abs(y - rowY(g, k)) <= 0.053f * g[3] && abs(x - g[0]) <= rowHalfW(g, k)) return k
+        for (k in 0 until ROWS) if (abs(y - rowY(g, k)) <= 0.047f * g[3] && abs(x - g[0]) <= rowHalfW(g, k)) return k
         return -1
     }
 
@@ -832,11 +1031,13 @@ class GlassView(ctx: Context) : View(ctx) {
                 // API 33+: LocaleManager recreates activities itself; 31–32 — recreate by hand.
                 if (android.os.Build.VERSION.SDK_INT < 33) (context as? android.app.Activity)?.recreate()
             }
-            8 -> context.startActivity(android.content.Intent(context, MainActivity::class.java))
-            9 -> context.startActivity(android.content.Intent(context, AboutActivity::class.java))
+            8 -> { bubbleAlpha = BubbleBg.nextAlpha(bubbleAlpha); prefs.edit().putInt("bubble_alpha", bubbleAlpha).apply() }
+            9 -> { bubbleColor = BubbleBg.nextColor(bubbleColor); prefs.edit().putInt("bubble_color", bubbleColor).apply() }
+            10 -> context.startActivity(android.content.Intent(context, MainActivity::class.java))
+            11 -> context.startActivity(android.content.Intent(context, AboutActivity::class.java))
             else -> return
         }
-        haptic(VibrationEffect.Composition.PRIMITIVE_TICK, 0.5f)
+        if (k == 2 && vibOn) haptic(VibrationEffect.Composition.PRIMITIVE_TICK, 0.5f)   // вибрацию только что включили
     }
 
     private fun nowSec(): Float = (SystemClock.uptimeMillis() - t0) / 1000f
@@ -1014,8 +1215,9 @@ class GlassView(ctx: Context) : View(ctx) {
                         floaters.release(0f, 0f)
                         // в раскрытом «Рекавери» тап по строке трека — плеер, а не схлопывание
                         val hi = floaters.bodies.indexOf(h)
-                        if (!(h.open && ((hi == TRACK && tracksTap(e.x, e.y)) || (hi == FloatCards.VOICE && voicesTap(e.y))))) {
+                        if (!(h.open && ((hi == TRACK && tracksTap(e.x, e.y)) || (hi == FloatCards.VOICE && voicesTap(e.y)) || (hi == FloatCards.FOOD && foodTap(e.x, e.y)) || (hi == 2 && stressTap(e.x, e.y))))) {
                             floaters.toggle(h)
+                            if (hi == 2 && !h.open) stressAuto()
                             play(if (h.open) sOpen else sClose)
                             haptic(if (h.open) VibrationEffect.Composition.PRIMITIVE_QUICK_RISE
                                 else VibrationEffect.Composition.PRIMITIVE_QUICK_FALL, 0.6f)
@@ -1033,7 +1235,15 @@ class GlassView(ctx: Context) : View(ctx) {
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 downAt = SystemClock.uptimeMillis(); downX = e.x; downY = e.y; moved = false
-                if (inSettings(e.x, e.y)) { setDown = true; return true }   // строки пузыря, лава не трогается
+                if (inSettings(e.x, e.y)) {   // строки пузыря, лава не трогается
+                    setDown = true
+                    val k = settingsRow(e.x, e.y)
+                    if (k >= 0) {   // нажатие: вспышка, раздувание и отклик сразу под пальцем
+                        pressRow = k; pressAt = SystemClock.uptimeMillis()
+                        haptic(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.9f)
+                    }
+                    return true
+                }
                 setDown = false
                 // палец на графике раскрытого пузыря — курсор времени, пузырь не берётся (glass12)
                 if (!setOpen) chartHits.entries.firstOrNull { it.value.contains(e.x, e.y) }?.let { (v, r) ->

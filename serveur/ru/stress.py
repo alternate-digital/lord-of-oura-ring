@@ -155,6 +155,20 @@ def day_start(con_derived, day: str) -> int:
     return int(r[0]) if r and r[0] else _msk_unix(day, DAY_START_H)
 
 
+def day_end(con_derived, day: str, t0: int, now: int) -> int:
+    """Отбой: начало следующей ночи кольца (позже подъёма, до 06:00 МСК следующего дня) — вечер
+    после полуночи остаётся в этом дне; ночи нет — 06:00 МСК следующего дня. Не позже now."""
+    from datetime import date, timedelta
+    nxt = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+    hi = _msk_unix(nxt, DAY_START_H)
+    try:
+        r = con_derived.execute("SELECT MIN(start_unix) FROM sleep_scores WHERE start_unix > ? AND start_unix < ?",
+                                (t0, hi)).fetchone()
+    except sqlite3.Error:
+        r = None
+    return min(int(now), int(r[0]) if r and r[0] else hi)
+
+
 def _sd(v):
     return statistics.pstdev(v) if len(v) > 1 else 0.0
 
@@ -177,7 +191,8 @@ def stress_timeline(con_raw, con_derived, t0: int, t1: int) -> dict:
         wa = [a for m, a in act.items() if w0 <= m < w0 + WINDOW_S]
         moving = (sum(a.get("steps") or 0 for a in wa) >= TL_MOVE_STEPS
                   or any((a.get("met") or 0) >= TL_MOVE_MET for a in wa))
-        st = "none" if len(mins) < TL_MIN_HR_MINUTES else "move" if moving else "ok"
+        # в движении кольцо часто не меряет пульс: такое окно — «движение», а не «нет данных»
+        st = "move" if moving else "none" if len(mins) < TL_MIN_HR_MINUTES else "ok"
         windows.append({"t": w0, "state": st, "s": None, "zone": None, "hrv": False,
                         "_hr": statistics.fmean(mins) if st == "ok" else None})
     ok = [w for w in windows if w["state"] == "ok"]

@@ -205,6 +205,59 @@ class TalkdTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.inject.calls, ["привет"])
         c.close()
 
+    async def test_busy_note_once_per_connection(self):  # «Записала» перебивала
+        self.d.busy_after = 0.05
+        self.ready.ev.clear()
+        c = await self.phone()
+        await c.send({"phrase": "привет"})
+        self.assertEqual(await c.state(), {"state": "queued"})
+        self.assertEqual(await c.state(), {"state": "speaking"})
+        self.assertEqual(await c.state(), {"state": "queued"})
+        self.ready.ev.set()
+        self.assertEqual(await c.state(), {"state": "thinking"})
+        self.ready.ev.clear()
+        self.clock.t += 5  # тишина после фразы занятости кончилась
+        await c.send({"phrase": "ещё"})
+        self.assertEqual(await c.state(), {"state": "queued"})
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.tts.said, [talkd.BUSY_TEXT])
+        self.ready.ev.set()
+        self.assertEqual(await c.state(), {"state": "thinking"})
+        self.assertEqual(self.inject.calls, ["привет", "ещё"])
+        c.close()
+
+    def test_busy_after_waits_long(self):  # в разговоре окно занято секунды — молчать
+        self.assertEqual(talkd.BUSY_AFTER, 20.0)
+
+    async def test_close_after_heard_injects_note(self):  # знать, что разговор кончился
+        c = await self.phone()
+        await c.send({"phrase": "привет"})
+        self.assertEqual(await c.state(), {"state": "queued"})
+        self.assertEqual(await c.state(), {"state": "thinking"})
+        c.close()
+        for _ in range(40):
+            if len(self.inject.calls) > 1:
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(self.inject.calls, ["привет", talkd.CLOSED_TEXT])
+
+    async def test_close_without_phrases_no_note(self):
+        c = await self.phone()
+        c.close()
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.inject.calls, [])
+
+    async def test_replaced_phone_no_note(self):
+        c = await self.phone()
+        await c.send({"phrase": "привет"})
+        self.assertEqual(await c.state(), {"state": "queued"})
+        self.assertEqual(await c.state(), {"state": "thinking"})
+        c2 = await self.phone()
+        await asyncio.sleep(0.2)
+        self.assertEqual(self.inject.calls, ["привет"])
+        c.close()
+        c2.close()
+
     async def test_free_window_no_busy_note(self):
         self.d.busy_after = 0.05
         c = await self.phone()

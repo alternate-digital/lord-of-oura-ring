@@ -61,6 +61,11 @@ Phone endpoints (Bearer token `OURA_PHONE_TOKEN`, checked with
 | `POST /ingest/phone` | phone steps and screen-on intervals |
 | `POST /ingest/diary` | evening diary answers |
 | `GET /ingest/today`, `POST /ingest/refresh` | data for the Today screen |
+| `GET /ingest/stress` | stress of one day |
+| `POST /ingest/activity/label`, `/ingest/settings`, `/ingest/food/*`, `POST /ingest/body` | activity labels and goal; food marks and plan; weight and body composition |
+| `GET /ingest/alerts` | notifications for the app |
+| `POST /ingest/dictate` | speech to text for the diary field |
+| `POST /ingest/applog` | app log, sent only when you tap the button in settings (1 MiB limit) |
 | `GET /ingest/recovery/{id}`, `GET /ingest/voice/{id}` | audio tracks and voice briefings |
 | `WS /ingest/talk` | voice mode: 16 kHz PCM from the phone, replies back |
 
@@ -84,6 +89,10 @@ Analysis:
 | `steps_calib` | ring steps calibrated against the phone step counter |
 | `report` | `night`, `week`, `correlate` reports as JSON and text |
 | `factors`, `diary` | evening factors (caffeine, workout, …) |
+| `activity` | activity points, weekly goal, labelled stretches |
+| `food` | weight trend, goal line, treats, rules, body composition |
+| `alerts` | notification feed for the app |
+| `dictate`, `applog` | diary dictation, app logs |
 | `import_oura` | import of the official Oura data export, without duplicates |
 | `infographic` | data for the day and week image cards |
 | `notify` | what to tell the assistant now: night ready, diary note, stress, break (`pending` / `sent`) |
@@ -100,6 +109,7 @@ Analysis:
 | `data/inbox/`, `data/imports/` | uploaded Oura exports |
 | `data/recovery/` | audio tracks and `tracks.json` |
 | `data/talk/` | voice-mode socket and log |
+| `data/applog/` | the last 30 app logs |
 
 Nothing leaves the server except the optional LLM and speech-recognition calls
 you configure yourself.

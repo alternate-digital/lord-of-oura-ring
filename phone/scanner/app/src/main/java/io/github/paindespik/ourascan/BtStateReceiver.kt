@@ -4,7 +4,6 @@ import android.bluetooth.BluetoothAdapter
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.util.Log
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
@@ -20,7 +19,7 @@ class BtStateReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
         if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
         if (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) != BluetoothAdapter.STATE_ON) return
-        Log.i("OuraWorker", "Bluetooth rallumé → sync immédiate")
+        AppLog.i("OuraWorker", "Bluetooth rallumé → sync immédiate")
         WorkManager.getInstance(ctx).enqueueUniqueWork(
             "oura-sync-bt-on",
             ExistingWorkPolicy.KEEP,

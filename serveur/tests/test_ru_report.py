@@ -137,6 +137,82 @@ class HistoryTest(unittest.TestCase):
         self.assertEqual(c["factors"]["meditation_tag"]["unknown"], 1)
 
 
+class FoodReportTest(unittest.TestCase):
+    """Данные вечернего разбора питания (ru.report.food)."""
+    DAY = "2026-12-10"
+    NEXT = "2026-12-11"
+
+    def setUp(self):
+        from ru.schema import ensure_ru_schema
+        self.der = sqlite3.connect(":memory:")
+        self.raw = sqlite3.connect(":memory:")
+        ensure_ru_schema(self.der)
+        self.addCleanup(self.der.close)
+        self.addCleanup(self.raw.close)
+
+    def set_plan(self, start_kg=78.5, goal_kg=69.0):
+        from ru import food
+        food.set_plan(self.der, self.DAY, start_kg, goal_kg, "2027-04-30", 3, now=msk("2026-12-10 09:00"))
+
+    def weights(self, kg):
+        from ru import food
+        for back, v in zip((2, 1, 0), kg):
+            day = f"2026-12-{10 - back:02d}"
+            food.put_body(self.der, day, "weight", v, "tg", msk(f"{day} 08:00"))
+
+    def test_without_plan_none(self):
+        self.assertIsNone(report.food_report(self.der, self.raw, self.DAY))
+
+    def test_fields(self):
+        from ru import food
+        from ru.factors import add_factors
+        self.set_plan()
+        self.weights((78.0, 78.6, 78.2))
+        add_factors(self.der, self.DAY, {"rules": "0", "trigger": "компания", "late_meal": "1"})
+        food.add_mark(self.der, self.DAY, "treat", "сладкое", "voice", msk("2026-12-10 16:00"))
+        food.streak_done(self.der, self.DAY)
+        self.der.commit()
+        r = report.food_report(self.der, self.raw, self.DAY)
+        self.assertEqual(set(r), {"day", "diary", "rules", "trigger", "late_meal", "marks", "treats",
+                                  "weight", "body", "to_goal", "zone_text", "streak", "tomorrow", "risk",
+                                  "red_week_plan"})
+        self.assertEqual(r["day"], self.DAY)
+        self.assertTrue(r["diary"])
+        self.assertEqual((r["rules"], r["trigger"], r["late_meal"]), (0, "компания", 1))
+        self.assertEqual([(m["kind"], m["what"]) for m in r["marks"]], [("treat", "сладкое")])
+        self.assertEqual(r["treats"], {"week": 3, "used": 1, "left": 2})
+        self.assertEqual((r["weight"]["avg"], r["weight"]["zone"]), (78.27, "green"))
+        self.assertEqual(r["to_goal"], round(78.27 - 69.0, 1))
+        self.assertEqual(r["zone_text"], "зелёная")
+        self.assertTrue(r["streak"]["today_done"])
+        self.assertEqual(r["tomorrow"], {"guests": False})
+        self.assertEqual(r["risk"]["level"], "low")
+        self.assertFalse(r["red_week_plan"])
+
+    def test_red_zone_plans_week(self):
+        self.set_plan()
+        self.weights((101.0, 101.2, 100.8))
+        r = report.food_report(self.der, self.raw, self.DAY)
+        self.assertEqual(r["weight"]["zone"], "red")
+        self.assertEqual(r["zone_text"], "красная")
+        self.assertTrue(r["red_week_plan"])
+
+    def test_guests_tomorrow(self):
+        from ru import food
+        self.set_plan()
+        food.add_mark(self.der, self.NEXT, "guests", {"at": "19:00", "plan": "2 кружки", "limit": 2},
+                      "app", msk("2026-12-10 20:00"))
+        r = report.food_report(self.der, self.raw, self.DAY)
+        self.assertEqual(r["tomorrow"], {"guests": True})
+        self.assertEqual(r["marks"], [])
+
+    def test_no_diary(self):
+        self.set_plan()
+        r = report.food_report(self.der, self.raw, self.DAY)
+        self.assertFalse(r["diary"])
+        self.assertEqual((r["rules"], r["trigger"], r["late_meal"]), (None, None, None))
+
+
 class ReportTest(EnvMixin, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -218,6 +294,40 @@ class ReportTest(EnvMixin, unittest.TestCase):
                                      "hrv": round(r["hrv_rmssd"] - 20.0, 1), "bedtime_min": 10})
         self.assertIsNone(report.night_report(der, raw, self.nights[0])["diff"])
         self.assertEqual(r["norm"]["n"], len(self.nights) - 1)
+
+    def test_night_report_has_activity(self):
+        """Активность вечера: баллы дня, неделя на конец дня, цель, статус (план, Task 4)."""
+        from datetime import date, timedelta
+        der, raw = self.copy_der()
+        night = self.nights[-1]
+        evening = (date.fromisoformat(night) - timedelta(days=1)).isoformat()
+        der.execute("INSERT OR REPLACE INTO activity_daily (day, steps, low_min, medium_min, high_min, worn_min)"
+                    " VALUES (?, 5000, 20, 40, 10, 600)", (evening,))
+        der.commit()
+        a = report.night_report(der, raw, night)["activity"]
+        self.assertEqual(set(a), {"day", "points", "week_points", "goal", "status"})
+        self.assertEqual((a["day"], a["points"], a["goal"]), (evening, 60, 600))
+        self.assertGreaterEqual(a["week_points"], 60)
+        self.assertIn(a["status"], ("on_track", "done", "behind", "idle2"))
+
+    def test_night_report_food_line(self):
+        """Строка питания утром: средняя, зона, до цели, запас, риск; поздний ужин — при показе."""
+        from datetime import date, timedelta
+        from ru import food
+        der, raw = self.copy_der()
+        night = self.nights[-1]
+        self.assertIsNone(report.night_report(der, raw, night)["food"])
+        goal_day = (date.fromisoformat(night) + timedelta(days=120)).isoformat()
+        food.set_plan(der, night, 78.5, 69.0, goal_day, 3)
+        food.put_body(der, night, "weight", 78.1, "tg", msk(f"{night} 09:00"))
+        f = report.night_report(der, raw, night)["food"]
+        self.assertEqual(set(f), {"avg", "zone", "to_goal", "treats", "risk", "body"})
+        self.assertEqual((f["avg"], f["zone"], f["to_goal"]), (78.1, "green", 9.1))
+        self.assertIsNone(f["body"])
+        self.assertEqual(f["treats"], {"week": 3, "used": 0, "left": 3})
+        self.assertIn("level", f["risk"])
+        food.set_late_meal_show(der, True)
+        self.assertIn("late_meal", report.night_report(der, raw, night)["food"])
 
     def test_night_report_illness(self):
         der, raw = self.copy_der()

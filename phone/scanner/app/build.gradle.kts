@@ -23,8 +23,8 @@ android {
         applicationId = "io.github.paindespik.ourascan"
         minSdk = 31
         targetSdk = 36
-        versionCode = 29
-        versionName = "0.10-diary"
+        versionCode = 41
+        versionName = "0.13.1"
 
         buildConfigField("String", "OURA_SERVER", "\"${secret("OURA_SERVER")}\"")
         buildConfigField("String", "PHONE_TOKEN", "\"${secret("PHONE_TOKEN", System.getenv("OURA_PHONE_TOKEN") ?: "")}\"")
@@ -104,5 +104,9 @@ dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.work:work-runtime-ktx:2.9.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // 1.1.0 стабильная требует AGP 8.9.1 (у проекта 8.5.2); alpha12 — тот же API, AGP 8.5 ок
+    implementation("androidx.health.connect:connect-client:1.1.0-alpha12")
+    // connect-client тянет guava только в runtime, а WorkManager-у нужен ListenableFuture уже на компиляции
+    compileOnly("com.google.guava:guava:31.1-android")
     testImplementation("junit:junit:4.13.2")
 }

@@ -88,6 +88,12 @@ class DiaryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             diary.save(self.con, "2026-12-09", {"walk": "1"}, "я" * 501, NOW)
 
+    def test_late_diary_for_yesterday(self):
+        # дневник за вчера, сохранённый после полуночи, всё равно засчитывает день серии
+        diary.save(self.con, "2026-12-09", {"walk": "1"}, "", msk(2026, 12, 10, 0, 30))
+        row = self.con.execute("SELECT kind FROM streak WHERE day = '2026-12-09'").fetchone()
+        self.assertEqual(row, ("done",))
+
     def test_state_answered_any_source(self):
         self.assertEqual(diary.state(self.con, "2026-12-09"),
                          {"day": "2026-12-09", "answered": False, "factors": {}})

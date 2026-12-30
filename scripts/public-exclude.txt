@@ -5,3 +5,4 @@ data/
 deploy/ru/
 secrets.properties
 .env
+docs/REMARKS-*.md

@@ -33,6 +33,7 @@ T_TEMP_PERIOD = 105
 T_MOTION_PERIOD = 107
 T_FEATURE = 108
 T_ACM = 114
+T_EHR_TRACE = 115
 T_SLEEP_TEMP = 117
 T_BEDTIME = 118
 T_SELF_TEST = 121
@@ -860,7 +861,8 @@ def day_hr_minutes(con, axis, t0, t1, min_beats=5):
     """FC de jour : mesures de l'anneau à la LED verte (tag 128, suspendues
     pendant le sommeil). Médiane par minute des FC de bonne qualité (l'anneau ne
     renseigne hr_bpm que pour les battements de qualité 1), si la minute en
-    compte au moins min_beats : {minute_unix: bpm}."""
+    compte au moins min_beats : {minute_unix: bpm}. Les minutes sans LED verte
+    sont complétées par la FC d'effort (ehr_hr_minutes, EXERCISE_HR)."""
     s_ds, e_ds = axis.to_ds(t0 - 600), axis.to_ds(t1 + 600)
     acc = {}
     for rt, cap, dj in rows(con, "SELECT ring_timestamp, captured_unix, decoded_json FROM events"
@@ -872,7 +874,53 @@ def day_hr_minutes(con, axis, t0, t1, min_beats=5):
         hrs = [b for b in ((jget(dj) or {}).get("hr_bpm") or []) if HR_MIN_BPM <= b <= HR_MAX_BPM]
         if hrs:
             acc.setdefault(int(t // 60) * 60, []).extend(hrs)
-    return {m: statistics.median(v) for m, v in sorted(acc.items()) if len(v) >= min_beats}
+    out = {m: statistics.median(v) for m, v in acc.items() if len(v) >= min_beats}
+    for m, v in ehr_hr_minutes(con, axis, t0, t1).items():
+        out.setdefault(m, v)
+    return dict(sorted(out.items()))
+
+
+def decode_ehr_trace(body):
+    """ehr_trace_event (tag 0x73, EXERCISE_HR) : compteur, type de trace (0 ACM =
+    spectre du mouvement, 1 PPG), puis triplets (freq1, freq2, pov×10) triés par
+    pov décroissant. Format déduit par open_oura (Ring 5), non validé sur Ring 4."""
+    if not body or len(body) < 5 or (len(body) - 2) % 3:
+        return None
+    peaks = [tuple(body[i:i + 3]) for i in range(2, len(body), 3)]
+    return {"counter": body[0], "trace": {0: "acm", 1: "ppg"}.get(body[1], "unknown"),
+            "peaks": peaks}
+
+
+EHR_CADENCE_BPM = 5      # pic PPG à ±5 du pic de mouvement → cadence, pas le pouls
+EHR_MIN_PER_MIN = 2      # estimations par minute (une toutes les 12 s)
+
+
+def ehr_hr_minutes(con, axis, t0, t1):
+    """FC pendant l'effort : pour chaque trace PPG, le plus fort pic qui ne tombe
+    pas sur la cadence (pic principal de la trace ACM précédente, ≤ 12 s avant) ;
+    médiane par minute si ≥ EHR_MIN_PER_MIN estimations : {minute_unix: bpm}."""
+    s_ds, e_ds = axis.to_ds(t0 - 600), axis.to_ds(t1 + 600)
+    acc, cadence = {}, None
+    for rt, cap, body in rows(con, "SELECT ring_timestamp, captured_unix, body FROM events"
+                                   " WHERE tag=? AND ring_timestamp>=? AND ring_timestamp<?"
+                                   " ORDER BY ring_timestamp",
+                              (T_EHR_TRACE, s_ds or 0, e_ds or 1 << 62)):
+        tr = decode_ehr_trace(bytes(body or b""))
+        if not tr:
+            continue
+        if tr["trace"] == "acm":
+            cadence = (rt, (tr["peaks"][0][0] + tr["peaks"][0][1]) / 2)
+            continue
+        if tr["trace"] != "ppg":
+            continue
+        cad = cadence[1] if cadence and 0 <= rt - cadence[0] <= 120 else None
+        bpm = next((f for f in ((a + b) / 2 for a, b, _ in tr["peaks"])
+                    if cad is None or abs(f - cad) > EHR_CADENCE_BPM), None)
+        t = axis(rt, cap)
+        if bpm is None or t is None or not t0 <= t < t1 or not HR_MIN_BPM <= bpm <= HR_MAX_BPM:
+            continue
+        acc.setdefault(int(t // 60) * 60, []).append(bpm)
+    return {m: statistics.median(v) for m, v in sorted(acc.items()) if len(v) >= EHR_MIN_PER_MIN}
 
 
 def rest_periods(con, axis, nights, max_h=3.0):

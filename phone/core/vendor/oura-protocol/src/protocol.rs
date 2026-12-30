@@ -24,6 +24,7 @@ pub mod feature {
     pub const EXERCISE_HR: u8 = 0x03;
     pub const SPO2: u8 = 0x04;
     pub const RESTING_HR: u8 = 0x08;
+    pub const REAL_STEPS: u8 = 0x0b;
     pub const CHARGING_CONTROL: u8 = 0x0e;
 }
 

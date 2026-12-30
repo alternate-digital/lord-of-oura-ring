@@ -21,7 +21,6 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
-import android.util.Log
 
 /**
  * Плеер вкладки «Восстановление» (spec 2026-12-08-oura-recovery-tab-design):
@@ -166,10 +165,10 @@ class RecoveryPlayerService : Service() {
             p.setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
             p.setDataSource(path)
             p.setOnCompletionListener { onDone() }
-            p.setOnErrorListener { _, what, extra -> Log.w(TAG, "error $what/$extra"); stopAll(); true }
+            p.setOnErrorListener { _, what, extra -> AppLog.w(TAG, "error $what/$extra"); stopAll(); true }
             p.prepare()
         } catch (e: Exception) {
-            Log.w(TAG, "prepare $id: $e")
+            AppLog.w(TAG, "prepare $id: $e")
             p.release()
             java.io.File(path).delete()        // битый файл — скачается заново
             return

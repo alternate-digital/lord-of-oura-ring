@@ -4,6 +4,7 @@
 Один комментарий на (kind, day); повтор заменяет; старше 30 дней удаляется при публикации.
 CLI (хост: bin/oura-voice): python -m ru.voice add KIND DAY DURATION_S < mp3 → id;
                             python -m ru.voice rm ID.
+KIND: night|steps|week|food.
 GET /ingest/voice/{id} — MP3 по X-Oura-Token.
 """
 import math
@@ -19,7 +20,7 @@ from fastapi.responses import FileResponse
 
 from ru.ingest_phone import check_token, derived_path
 
-KINDS = ("night", "steps", "week")
+KINDS = ("night", "steps", "week", "food")
 MAX_BYTES = 10 * 1024 * 1024
 MIN_S, MAX_S = 1, 600
 KEEP_S = 30 * 86400

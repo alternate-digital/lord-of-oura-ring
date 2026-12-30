@@ -11,36 +11,11 @@ import java.time.ZoneId
 class DiaryTest {
     private val msk = ZoneId.of("Europe/Moscow")
     private fun dayFor(t: Long) = Diary.dayFor(t, msk)
-    private fun notify(t: Long, i: DiaryInfo?, d: String?, n: String?) = Diary.shouldNotify(t, i, d, n, msk)
     private fun at(s: String): Long = LocalDateTime.parse(s).atZone(msk).toInstant().toEpochMilli()
 
     @Test fun dayForEveningIsSameDay() = assertEquals("2026-12-09", dayFor(at("2026-12-09T23:50")))
     @Test fun dayForBefore6IsYesterday() = assertEquals("2026-12-08", dayFor(at("2026-12-09T05:59")))
     @Test fun dayForAt6IsToday() = assertEquals("2026-12-09", dayFor(at("2026-12-09T06:00")))
-
-    @Test fun notifyWindow() {
-        assertFalse(notify(at("2026-12-09T21:29"), null, null, null))
-        assertTrue(notify(at("2026-12-09T21:30"), null, null, null))
-        assertTrue(notify(at("2026-12-10T02:00"), null, null, null))
-        assertFalse(notify(at("2026-12-10T06:00"), null, null, null))
-        assertFalse(notify(at("2026-12-09T12:00"), null, null, null))
-    }
-
-    @Test fun notifyOncePerDay() {
-        val now = at("2026-12-09T22:00")
-        assertFalse(notify(now, null, "2026-12-09", null))
-        assertFalse(notify(now, null, null, "2026-12-09"))
-        assertTrue(notify(now, null, "2026-12-08", "2026-12-08"))
-        // ночью 02:00 день — вчерашний: отметка за вчера гасит
-        assertFalse(notify(at("2026-12-10T02:00"), null, null, "2026-12-09"))
-    }
-
-    @Test fun answeredOnServerStopsNotify() {
-        val now = at("2026-12-09T22:00")
-        assertFalse(notify(now, DiaryInfo("2026-12-09", true, mapOf("walk" to "1")), null, null))
-        assertTrue(notify(now, DiaryInfo("2026-12-09", false, emptyMap()), null, null))
-        assertTrue(notify(now, DiaryInfo("2026-12-08", true, mapOf("walk" to "1")), null, null))
-    }
 
     @Test fun bodyRoundTripsThroughMiniJson() {
         val note = "соседи \"шумели\"\nпотом \\ тишина\t\u0001"
@@ -68,12 +43,36 @@ class DiaryTest {
         assertNull(TodayParser.parse("""{"generated": 1, "diary": {"answered": true}}""")!!.diary)
     }
 
-    @Test fun dayAndWindowFollowGivenZone() {
-        // 21:30 по Нью-Йорку — окно дневника там, а не по Москве
+    @Test fun dayFollowsGivenZone() {
+        // 05:30 по Нью-Йорку — ещё вчерашний вечер там, хотя по Москве уже день
         val ny = ZoneId.of("America/New_York")
-        val t = LocalDateTime.parse("2026-12-09T21:30").atZone(ny).toInstant().toEpochMilli()
+        val t = LocalDateTime.parse("2026-12-10T05:30").atZone(ny).toInstant().toEpochMilli()
         assertEquals("2026-12-09", Diary.dayFor(t, ny))
-        assertTrue(Diary.shouldNotify(t, null, null, null, ny))
-        assertFalse(Diary.shouldNotify(t - 3_600_000, null, null, null, ny))
+        assertEquals("2026-12-10", Diary.dayFor(t, msk))
+    }
+
+    @Test fun noCaffeineTogglesZero() {
+        assertEquals("0", Diary.toggleNone(null))
+        assertEquals("0", Diary.toggleNone("15:30"))
+        assertNull(Diary.toggleNone("0"))
+    }
+
+    @Test fun caffeineTimeOnlyForHhMm() {
+        assertEquals("15:30", Diary.timeOf("15:30"))
+        assertNull(Diary.timeOf("0"))
+        assertNull(Diary.timeOf(null))
+        assertNull(Diary.timeOf("1"))
+    }
+
+    /** Чипы «что подтолкнуло» уходят в trigger только при отступлении (rules=0). */
+    @Test fun triggerWrittenOnlyWhenRulesBroken() {
+        fun factors(body: String) = (MiniJson.parse(body) as Map<*, *>)["factors"] as Map<*, *>
+        val broke = factors(Diary.body("2026-12-09", mapOf("rules" to "0"), "", listOf("голод", "компания")))
+        assertEquals("голод, компания", broke["trigger"])
+        val kept = factors(Diary.body("2026-12-09", mapOf("rules" to "1"), "", listOf("голод", "компания")))
+        assertNull(kept["trigger"])
+        assertNull(factors(Diary.body("2026-12-09", emptyMap(), "", listOf("голод")))["trigger"])
+        val long = factors(Diary.body("2026-12-09", mapOf("rules" to "0"), "", listOf("х".repeat(140))))
+        assertEquals(100, (long["trigger"] as String).length)
     }
 }

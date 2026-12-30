@@ -20,12 +20,10 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import okhttp3.OkHttpClient
@@ -78,6 +76,7 @@ class TalkActivity : Activity() {
     private var micThread: Thread? = null
     private var playThread: Thread? = null
 
+    private lateinit var focus: FocusHold
     private lateinit var bubble: Bubble
     private lateinit var label: TextView
 
@@ -85,17 +84,18 @@ class TalkActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         volumeControlStream = AudioManager.STREAM_MUSIC
+        focus = FocusHold.of(getSystemService(AudioManager::class.java))
         bubble = Bubble(this)
         label = TextView(this).apply {
             setTextColor(Color.WHITE); textSize = 22f; gravity = Gravity.CENTER
             setPadding(dp(16), dp(16), dp(16), dp(24))
         }
-        val stop = Button(this).apply { text = L10n.t("tk.stop"); setOnClickListener { stopTapped() } }
-        val end = Button(this).apply { text = L10n.t("tk.end"); setOnClickListener { finish() } }
+        val stop = ObsidianButton(this).apply { text = L10n.t("tk.stop"); textSize = 18f; row = 0; setOnClickListener { stopTapped() } }
+        val end = ObsidianButton(this).apply { text = L10n.t("tk.end"); textSize = 18f; row = 1; setOnClickListener { finish() } }
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
-            addView(stop, LinearLayout.LayoutParams(0, dp(64), 1f).apply { setMargins(dp(12), 0, dp(6), 0) })
-            addView(end, LinearLayout.LayoutParams(0, dp(64), 1f).apply { setMargins(dp(6), 0, dp(12), 0) })
+            addView(stop, LinearLayout.LayoutParams(0, dp(72), 1f).apply { setMargins(dp(12), 0, dp(6), 0) })
+            addView(end, LinearLayout.LayoutParams(0, dp(72), 1f).apply { setMargins(dp(6), 0, dp(12), 0) })
         }
         val wrap = LinearLayout.LayoutParams.WRAP_CONTENT
         val fill = LinearLayout.LayoutParams.MATCH_PARENT
@@ -114,6 +114,7 @@ class TalkActivity : Activity() {
     override fun onStart() {
         super.onStart()
         RecoveryPlayerService.send(this, RecoveryPlayerService.ACTION_PAUSE)   // трек «Восстановления» — на паузу
+        focus.hold()                                                            // чужая музыка — на паузу
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) begin()
         else requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
     }
@@ -173,7 +174,7 @@ class TalkActivity : Activity() {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.w(TAG, "ws: ${t.javaClass.simpleName} ${response?.code ?: ""}")
+                AppLog.w(TAG, "ws: ${t.javaClass.simpleName} ${response?.code ?: ""}")
                 lost(my, response?.code)
             }
         })
@@ -274,7 +275,7 @@ class TalkActivity : Activity() {
                     t.write(pcm, 0, pcm.size)
                 }
             } catch (_: InterruptedException) {
-            } catch (e: IllegalStateException) { Log.w(TAG, "track: ${e.message}") }
+            } catch (e: IllegalStateException) { AppLog.w(TAG, "track: ${e.message}") }
         }, "talk-play").apply { start() }
 
         r.startRecording()
@@ -304,6 +305,7 @@ class TalkActivity : Activity() {
     }
 
     private fun teardown(sayClose: Boolean) {
+        if (::focus.isInitialized) focus.release()
         val was = running || ws != null || rec != null || track != null
         running = false
         gen++

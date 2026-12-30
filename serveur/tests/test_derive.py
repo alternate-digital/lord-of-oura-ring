@@ -364,6 +364,18 @@ class OpenNightTest(Base):
         self.assertTrue(ok)
         self.assertIn("activité", why)
 
+    def test_ring_data_end_for_last_night(self):
+        # конец данных кольца — для утреннего разбора (ru.notify): только у последней ночи
+        last = self.rows[-1]
+        self.assertIsNotNone(last["ring_data_unix"])
+        self.assertGreaterEqual(last["ring_data_unix"], self.wake)
+        self.assertEqual(last["ring_data_unix"],
+                         dn.ring_data_end(self.con, self.axis, self.wake, self.wake + 3600))
+        self.assertTrue(all(r["ring_data_unix"] is None for r in self.rows[:-1]))
+        # нет данных после конца сна — нет и запаса
+        self.assertIsNone(dn.ring_data_end(self.con, self.axis, self.wake + 10 * 86400,
+                                           self.wake + 10 * 86400))
+
     def test_only_last_night_provisional(self):
         self.assertEqual(self.rows[-1]["provisional"], 1)
         self.assertTrue(all(r["provisional"] == 0 for r in self.rows[:-1]))

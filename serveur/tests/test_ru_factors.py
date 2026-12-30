@@ -41,6 +41,16 @@ class TestFactors(unittest.TestCase):
         self.assertEqual(get_factors(self.con, "2026-12-08")["workout"], "19:00")
         self.assertEqual(get_factors(self.con, "2026-12-09")["workout"], "1")
 
+    def test_no_caffeine_is_zero(self):
+        # «Нет» в дневнике приложения: кофеина не было — caffeine_last=0 (замечание 10.12.2026)
+        add_factors(self.con, "2026-12-08", {"caffeine_last": "0"})
+        self.assertEqual(get_factors(self.con, "2026-12-08")["caffeine_last"], "0")
+        from ru.report import FACTOR_TESTS
+        r = {"evening": {"factors": {"caffeine_last": "0"}}}
+        self.assertIs(FACTOR_TESTS["caffeine_late"](r), False)
+        with self.assertRaises(ValueError):
+            add_factors(self.con, "2026-12-08", {"caffeine_last": "1"})
+
     def test_invalid_value_rejected(self):
         for pairs in ({"mind_load": "7"}, {"caffeine_last": "25:00"},
                       {"unknown": "1"}, {"walk": "2"}, {"workout": "да"},

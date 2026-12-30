@@ -69,6 +69,12 @@ class StoreTest(unittest.TestCase):
         voice.add(self.con, self.vdir, "steps", DAY, 60, MP3, NOW)
         self.assertEqual(len(self.files()), 2)
 
+    def test_food_kind(self):
+        self.assertIn("food", voice.KINDS)
+        vid = voice.add(self.con, self.vdir, "food", DAY, 60, MP3, NOW)
+        self.assertEqual(self.con.execute("SELECT kind FROM voice_comments WHERE id=?",
+                                          (vid,)).fetchone()[0], "food")
+
     def test_purge_older_than_30_days(self):
         old = voice.add(self.con, self.vdir, "night", "2026-11-01", 60, MP3, NOW - 31 * 86400)
         keep = voice.add(self.con, self.vdir, "night", "2026-11-20", 60, MP3, NOW - 29 * 86400)
@@ -141,6 +147,11 @@ class CliTest(unittest.TestCase):
         self.assertEqual(self.run_cli(["add", "night", DAY, "abc"], MP3).returncode, 2)
         self.assertEqual(self.run_cli(["add", "night"], MP3).returncode, 2)
         self.assertEqual(self.run_cli(["rm", "x"], b"").returncode, 2)
+
+    def test_add_food(self):
+        r = self.run_cli(["add", "food", DAY, "60"], MP3)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(os.listdir(os.path.join(self.tmp.name, "voice"))), 1)
 
 
 @unittest.skipIf(TestClient is None, "fastapi не установлен")

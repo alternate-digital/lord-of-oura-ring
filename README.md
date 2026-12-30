@@ -5,6 +5,12 @@ An Android app reads the ring over Bluetooth, your own server turns the raw
 data into sleep, readiness, stress and activity, and nothing leaves the
 machines you control.
 
+**Why.** The point of this project is to give AI full access to everything
+collected about you: ring data, sleep and activity history, diary factors,
+notes — all in one place. With the whole picture, your assistant can run a
+meta-analysis across sources, give real wellness advice instead of generic
+tips, and help you get better day by day.
+
 > Unofficial, independent project. Not affiliated with, endorsed by or
 > supported by Oura Health Oy. "Oura" is their trademark. This is not a
 > medical device; see [Disclaimer](#disclaimer).
@@ -31,7 +37,13 @@ official app until you pair it there again.
   readiness (estimates modelled on Oura's published contributors).
 - **Stress and heart rate** — daytime stress from heart rate against your
   resting norm, in 5-minute windows.
-- **Steps and activity** — steps and light / medium / high activity minutes.
+- **Steps and activity** — steps, light / medium / high activity minutes, and
+  weekly activity points against your own goal. Active stretches can be
+  labelled (house, walk, workout, other).
+- **Food and weight** (off until you set a goal) — weight trend against your
+  goal line, a weekly allowance of treats, your own "if … then …" rules and
+  evening hints. Weight, body fat and lean mass can come from Health Connect,
+  so any scale that writes there works.
 - **Recovery tab** — your own audio tracks (for example yoga nidra) served by
   your server, downloaded once and played offline.
 - **Reports** — morning night summary, 17:00 steps check, weekly review and
@@ -44,6 +56,8 @@ official app until you pair it there again.
 - **Evening diary** — a short questionnaire in the app (last caffeine,
   meditation, mental load, alcohol, late dinner, workout, walk and a free
   "Anything else?" field) stored as factors for the correlations.
+- **App notifications** — morning review ready, time to move, stress and break
+  hints, evening diary; delivered by your server, no push service involved.
 - **Voice mode (experimental)** — talk to an assistant through the phone.
   Speech recognition and synthesis currently support Russian only.
 - **Assistant hook** — the server can hand events (night ready, stress, diary
@@ -137,7 +151,7 @@ Full setup, all environment variables, history import and recovery tracks:
 
 ## Contact
 
-Questions, ideas and feedback: open an issue or discussion here, or write to
+Questions, ideas and feedback: write to
 cpo@alternate.digital (product) or cto@alternate.digital (technical and security).
 
 ## Limitations

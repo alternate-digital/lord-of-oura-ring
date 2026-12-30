@@ -28,6 +28,7 @@ use oura_link::client::OuraClient;
 use oura_link::error::Result as LinkResult;
 use oura_link::transport::Transport;
 use oura_protocol::auth::AuthResult;
+use oura_protocol::protocol::{feature, feature_mode};
 use oura_store::Store;
 
 // ---------------------------------------------------------------------------
@@ -95,6 +96,37 @@ struct Inner {
 pub struct Core {
     runtime: tokio::runtime::Runtime,
     inner: Arc<Inner>,
+}
+
+/// FC d'effort : REAL_STEPS d'abord (prémisse d'EXERCISE_HR, comme l'app Oura),
+/// puis EXERCISE_HR. En AUTOMATIC l'anneau lance lui-même la mesure quand il
+/// détecte un effort (événements 0x73/0x74, décodés côté serveur).
+const EXERCISE_FEATURES: [(u8, &str); 2] =
+    [(feature::REAL_STEPS, "steps"), (feature::EXERCISE_HR, "EHR")];
+
+fn features_summary(results: &[(&str, Option<String>)]) -> String {
+    results
+        .iter()
+        .map(|(name, err)| match err {
+            None => format!("{name} OK"),
+            Some(e) => format!("{name} KO ({e})"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Passe EXERCISE_FEATURES en AUTOMATIC ; non fatal (Ring 4 non vérifié).
+async fn enable_exercise_features<T: Transport>(client: &OuraClient<T>) -> String {
+    let mut results = Vec::new();
+    for (f, name) in EXERCISE_FEATURES {
+        let err = client
+            .set_feature_mode(f, feature_mode::AUTOMATIC)
+            .await
+            .err()
+            .map(|e| e.to_string());
+        results.push((name, err));
+    }
+    features_summary(&results)
 }
 
 // ---------------------------------------------------------------------------
@@ -225,10 +257,13 @@ async fn run_sync(inner: Arc<Inner>) {
             return;
         }
     }
+    // après le drain : un refus ou un timeout ne coûte pas les données
+    set("drain", "FC d'effort : features steps/EHR…");
+    let ehr = enable_exercise_features(&client).await;
     let s = status.lock().unwrap();
     let detail = format!(
-        "{} événements reçus, {} insérés, curseur {}",
-        outcome.events_synced, s.inserted, outcome.next_cursor
+        "{} événements reçus, {} insérés, curseur {}, {}",
+        outcome.events_synced, s.inserted, outcome.next_cursor, ehr
     );
     drop(s);
     set("done", &detail);
@@ -239,7 +274,6 @@ async fn run_sync(inner: Arc<Inner>) {
 ///   → setup + time-sync → features HR/SpO2 → sleep-analyze → drain complet.
 /// Le bond SMP est fait côté Kotlin (createBond) avant d'appeler ce flux.
 async fn run_ceremony(inner: Arc<Inner>) {
-    use oura_protocol::protocol::{feature, feature_mode};
 
     let status = inner.status.clone();
     let set = |st: &str, detail: &str| {
@@ -314,10 +348,11 @@ async fn run_ceremony(inner: Arc<Inner>) {
         .await
         .map(|()| "SpO2")
         .err();
+    let ehr = enable_exercise_features(&client).await;
     let sleep = client.check_sleep_analysis(true).await.err();
     // non fatals : la sync passe quand même
     let feat_detail = format!(
-        "features {} {} {}",
+        "features {} {} {} ({ehr})",
         feats.map(|e| format!("KO ({e})")).unwrap_or_else(|| "OK".into()),
         spo2.map(|e| format!("KO ({e})")).unwrap_or_else(|| "OK".into()),
         sleep.map(|e| format!("KO ({e})")).unwrap_or_else(|| "OK".into()),
@@ -746,5 +781,26 @@ pub extern "system" fn Java_io_github_paindespik_ourascan_Core_nativeDrop<'local
 pub extern "C" fn core_drop(core: *mut Core) {
     if !core.is_null() {
         unsafe { drop(Box::from_raw(core)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exercise_features_real_steps_before_exercise_hr() {
+        // REAL_STEPS est la prémisse d'EXERCISE_HR : l'ordre compte.
+        let ids: Vec<u8> = EXERCISE_FEATURES.iter().map(|(f, _)| *f).collect();
+        assert_eq!(ids, vec![0x0b, 0x03]);
+        assert_eq!(EXERCISE_FEATURES[0].0, feature::REAL_STEPS);
+        assert_eq!(EXERCISE_FEATURES[1].0, feature::EXERCISE_HR);
+    }
+
+    #[test]
+    fn features_summary_lists_ok_and_errors() {
+        let s = features_summary(&[("steps", None), ("EHR", Some("boom".into()))]);
+        assert_eq!(s, "steps OK, EHR KO (boom)");
+        assert_eq!(features_summary(&[]), "");
     }
 }

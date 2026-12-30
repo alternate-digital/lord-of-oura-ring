@@ -78,6 +78,11 @@ class MainActivity : Activity() {
     private lateinit var todayStatus: TextView
     private lateinit var btnRefresh: Button
     @Volatile private var refreshing = false
+    // Стресс по дням: выбранный день (null — авто: сегодня или вчера), загруженный и его статус
+    private var stressDay: String? = null
+    private var stressSel: Stress? = null
+    private var stressErr = false
+    private var stressGen = 0
 
     // голос ассистента: один плеер на экран, состояние кнопок переживает перерисовку
     private var player: MediaPlayer? = null
@@ -258,6 +263,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         Pusher.recordStepsAsync(this)   // шагомер читается только при открытом окне
+        HealthWeight.syncAsync(this)    // вес Picooc: без фонового разрешения Health Connect отдаёт его только сейчас
         resumed = true
         getSharedPreferences("oura", MODE_PRIVATE).registerOnSharedPreferenceChangeListener(todayListener)
         renderToday()
@@ -344,8 +350,18 @@ class MainActivity : Activity() {
         t.plan?.let { p -> TodayText.plan(p).takeIf { it.isNotEmpty() }?.let {
             todayBox.addView(header(L10n.t("m.plan"))); todayBox.addView(lines(it)) } }
         todayBox.addView(header(L10n.t("c.stress")))
-        todayBox.addView(lines(listOf(TodayText.stress(t.stress))))
-        t.stress?.takeIf { it.status == "ok" && it.windows.isNotEmpty() }?.let { st ->
+        val sd = stressDay
+        val shown = if (sd == null) StressDays.pick(t) else StressDays.local(t, sd) ?: stressSel?.takeIf { it.day == sd }
+        val day = sd ?: shown?.day?.takeIf { it.isNotEmpty() }
+        if (day != null) todayBox.addView(stressNav(day, t.day))
+        val note = when {
+            shown != null -> TodayText.stress(shown)
+            sd != null && stressErr -> L10n.t("sd.failed")
+            sd != null -> L10n.t("sd.loading")
+            else -> TodayText.stress(null)
+        }
+        todayBox.addView(lines(listOf(note)))
+        shown?.takeIf { StressDays.usable(it) }?.let { st ->
             val sv = StressView(this).apply { set(st) }
             todayBox.addView(sv)
             eventsUnder(sv)
@@ -353,11 +369,76 @@ class MainActivity : Activity() {
                 .apply { textSize = 12f; setTextColor(0xFF757575.toInt()) })
         }
         todayBox.addView(header(L10n.t("m.activity")))
+        TodayText.activityPoints(t.activity)?.let {
+            todayBox.addView(lines(listOf(it)).apply { textSize = 17f })
+        }
+        t.activity?.week?.let { todayBox.addView(ActWeekView(this).apply { set(it) }) }
         todayBox.addView(lines(listOfNotNull(TodayText.activity(t.activity), TodayText.battery(t.battery))))
+        t.activity?.segments?.takeIf { it.isNotEmpty() }?.let { segs ->
+            todayBox.addView(header(L10n.t("m.segments")))
+            todayBox.addView(ActivitySegmentsView(this, segs) { start, kind -> labelSegment(start, kind) })
+        }
         if (t.week.isNotEmpty()) {
             todayBox.addView(header(L10n.t("glass.week_sleep")))
             todayBox.addView(WeekView(this).apply { set(t.week, t.weekNormMin) })
         }
+    }
+
+    /** Ряд «‹  Вчера, 11.12  ›»: стрелка недоступна — тусклая и не нажимается. */
+    private fun stressNav(day: String, today: String) = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        fun arrow(glyph: String, to: String?) = Button(this@MainActivity).apply {
+            text = glyph
+            textSize = 20f
+            isEnabled = to != null
+            alpha = if (to != null) 1f else 0.3f
+            setOnClickListener { to?.let { stressGo(it) } }
+        }
+        addView(arrow("‹", StressDays.prev(day, today)))
+        addView(TextView(this@MainActivity).apply {
+            text = StressDays.label(day, today)
+            textSize = 15f
+            gravity = Gravity.CENTER
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        addView(arrow("›", StressDays.next(day, today)))
+    }
+
+    /** Переход к дню стресса: день из today — сразу; иначе GET /ingest/stress?day=, «загружаю…» до ответа. */
+    private fun stressGo(day: String) {
+        val t = getSharedPreferences("oura", MODE_PRIVATE).getString("today_json", null)?.let { TodayParser.parse(it) }
+        val gen = ++stressGen
+        stressDay = day
+        stressErr = false
+        if (StressDays.local(t, day) != null || stressSel?.day == day) {
+            renderToday()
+            return
+        }
+        renderToday()
+        val app = applicationContext
+        Thread {
+            val st = runCatching { runBlocking { Pusher.fetchStress(app, day) } }.getOrNull()
+            runOnUiThread {
+                if (isFinishing || isDestroyed || gen != stressGen) return@runOnUiThread
+                if (st != null) stressSel = st else stressErr = true
+                renderToday()
+            }
+        }.start()
+    }
+
+    /** Метка отрезка: POST, затем свежий today — отрезок перерисуется уже с меткой. */
+    private fun labelSegment(start: Long, kind: String) {
+        val app = applicationContext
+        todayStatus.text = L10n.t("m.refreshing")
+        Thread {
+            val ok = runCatching { runBlocking { Pusher.postLabel(app, start, kind) } }.getOrDefault(false)
+            if (ok) runCatching { runBlocking { Pusher.refreshToday(app) } }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                renderToday()
+                if (!ok) todayStatus.text = L10n.t("m.label_failed")
+            }
+        }.start()
     }
 
     /** Блок «Послушать ассистента»: кнопка на комментарий; MP3 из кэша, которых нет в списке, удаляются. */

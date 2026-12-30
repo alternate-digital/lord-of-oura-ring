@@ -33,6 +33,7 @@ class VoiceTest {
         assertEquals("Утро — разбор ночи, 1 мин 5 с", TodayText.voiceLabel(Voice(1, "night", "d", 0, 65.0)))
         assertEquals("Вечер — итог дня, 45 с", TodayText.voiceLabel(Voice(1, "steps", "d", 0, 44.6)))
         assertEquals("Неделя — выводы, 3 мин", TodayText.voiceLabel(Voice(1, "week", "d", 0, 180.0)))
+        assertEquals("Питание — разбор, 1 мин", TodayText.voiceLabel(Voice(1, "food", "d", 0, 60.0)))
         assertEquals("Комментарий", TodayText.voiceLabel(Voice(1, "other", "d", 0, 0.0)))
     }
 

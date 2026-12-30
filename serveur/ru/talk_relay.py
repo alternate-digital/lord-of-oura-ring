@@ -27,6 +27,7 @@ from ru.ingest_phone import _tokens  # noqa: E402
 
 SR = 16000
 GUARD = 0.3
+END_MS = int(os.environ.get("OURA_TALK_END_MS", "2500"))  # тишина, после которой фраза кончилась
 STT_TIMEOUT = 40.0
 WARM = b"\x00\x00" * (SR // 2)  # 0,5 с тишины: поднять модель stt из swap
 CONTROL = ("stop", "close")
@@ -58,7 +59,7 @@ def _token_ok(got: str) -> bool:
 class Relay:
     def __init__(self, ws: WebSocket, w: asyncio.StreamWriter, url: str, clock=time.monotonic):
         self.ws, self.w, self.url, self.clock = ws, w, url, clock
-        self.seg = vad.Segmenter(sr=SR)
+        self.seg = vad.Segmenter(sr=SR, end_ms=END_MS)
         self.speaking = False
         self.quiet_until = 0.0
         self.phrases: asyncio.Queue = asyncio.Queue()
